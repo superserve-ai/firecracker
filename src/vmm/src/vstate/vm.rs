@@ -531,8 +531,9 @@ impl Vm {
     ) -> Result<Option<DiffDump>, CreateSnapshotError> {
         use self::CreateSnapshotError::*;
 
-        // Need to check this here, as we create the file in the line below
-        let file_existed = mem_file_path.exists();
+        // SparseFull must inspect the opened file: a path lookup cannot prove that
+        // the bytes we are about to seek over are zero.
+        let check_file_size = snapshot_type == SnapshotType::SparseFull || mem_file_path.exists();
 
         let mut file = OpenOptions::new()
             .write(true)
@@ -548,7 +549,7 @@ impl Vm {
         // Every dump counts, a failed one too: it may have written part of the file.
         let zero_skip = self.common.first_dump.swap(false, Ordering::Relaxed) && zero_skip;
         let mut merged = false;
-        if file_existed {
+        if check_file_size {
             let file_size = file
                 .metadata()
                 .map_err(|e| MemoryBackingFile("get_metadata", e))?
@@ -610,11 +611,17 @@ impl Vm {
                     merged,
                 })
             }
-            SnapshotType::Full => {
+            SnapshotType::Full | SnapshotType::SparseFull => {
                 if merged {
                     hole_ranges(&mut file, discarded_file.iter())?;
                 }
-                self.guest_memory().dump(&mut file, &discarded)?;
+                // A new or truncated image reads zero throughout. On a same-size
+                // target, skipped pages could expose bytes from its previous contents.
+                if snapshot_type == SnapshotType::SparseFull && !merged {
+                    self.guest_memory().dump_sparse(&mut file)?;
+                } else {
+                    self.guest_memory().dump(&mut file, &discarded)?;
+                }
                 self.reset_dirty_bitmap();
                 self.guest_memory().reset_dirty();
                 None
@@ -1158,7 +1165,11 @@ pub(crate) mod tests {
         let ps = host_page_size();
         let size = mib_to_bytes(1);
         let page = |i: usize| GuestAddress((i * ps) as u64);
-        for snapshot_type in [SnapshotType::Diff, SnapshotType::Full] {
+        for snapshot_type in [
+            SnapshotType::Diff,
+            SnapshotType::Full,
+            SnapshotType::SparseFull,
+        ] {
             let (_kvm, mut vm) = setup_vm();
             let regions = anonymous(
                 [(GuestAddress(0), size)].into_iter(),
@@ -1169,7 +1180,7 @@ pub(crate) mod tests {
             vm.register_dram_memory_regions(regions).unwrap();
             let mem = vm.guest_memory();
 
-            // An earlier image of the same size, so both dumps write into its contents.
+            // An earlier image of the same size, so skipped zero pages would expose stale data.
             let tmp = TempFile::new().unwrap();
             tmp.as_file().write_all(&vec![0xaa; size]).unwrap();
             tmp.as_file().sync_all().unwrap();

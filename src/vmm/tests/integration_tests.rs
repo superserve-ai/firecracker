@@ -243,7 +243,7 @@ fn test_create_snapshot_records_resident_pages() {
 }
 
 fn verify_create_snapshot(
-    is_diff: bool,
+    snapshot_type: SnapshotType,
     pci_enabled: bool,
     memory_hotplug: bool,
 ) -> (TempFile, TempFile) {
@@ -252,7 +252,7 @@ fn verify_create_snapshot(
 
     let (vmm, _) = create_vmm(
         Some(NOISY_KERNEL_IMAGE),
-        is_diff,
+        snapshot_type == SnapshotType::Diff,
         true,
         pci_enabled,
         memory_hotplug,
@@ -268,10 +268,6 @@ fn verify_create_snapshot(
     controller.handle_request(VmmAction::Pause).unwrap();
 
     // Create snapshot.
-    let snapshot_type = match is_diff {
-        true => SnapshotType::Diff,
-        false => SnapshotType::Full,
-    };
     let snapshot_params = CreateSnapshotParams {
         snapshot_type,
         snapshot_path: snapshot_file.as_path().to_path_buf(),
@@ -894,12 +890,12 @@ fn test_create_snapshot_flatten_requires_delta_dir() {
 
 #[test]
 fn test_create_and_load_snapshot() {
-    for diff_snap in [false, true] {
+    for snapshot_type in [SnapshotType::Full, SnapshotType::Diff] {
         for pci_enabled in [false, true] {
             for memory_hotplug in [false, true] {
                 // Create snapshot.
                 let (snapshot_file, memory_file) =
-                    verify_create_snapshot(diff_snap, pci_enabled, memory_hotplug);
+                    verify_create_snapshot(snapshot_type, pci_enabled, memory_hotplug);
                 // Create a new microVm from snapshot. This only tests code-level logic; it verifies
                 // that a microVM can be built with no errors from given snapshot.
                 // It does _not_ verify that the guest is actually restored properly. We're using
@@ -910,6 +906,15 @@ fn test_create_and_load_snapshot() {
     }
 }
 
+#[test]
+fn test_sparse_full_snapshot_restores_standalone() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (state, memory) = verify_create_snapshot(SnapshotType::SparseFull, false, false);
+    let metadata = memory.as_file().metadata().unwrap();
+    assert!(metadata.blocks() * 512 < metadata.len());
+    verify_load_snapshot(state, memory);
+}
 
 // Protocol state-machine coverage for guarded dirty-tracking sessions: a
 // tracked load installs (session, 0); only the exact live token is accepted;
@@ -918,7 +923,7 @@ fn test_create_and_load_snapshot() {
 #[test]
 fn test_guarded_snapshot_session_lifecycle() {
     // A full snapshot to restore from.
-    let (snapshot_file, memory_file) = verify_create_snapshot(false, false, false);
+    let (snapshot_file, memory_file) = verify_create_snapshot(SnapshotType::Full, false, false);
 
     let restore = |tracking_session_id: Option<String>,
                    snapshot_file: &TempFile,
@@ -1132,7 +1137,7 @@ fn check_snapshot(mut microvm_state: MicrovmState) {
 
 fn get_microvm_state_from_snapshot(pci_enabled: bool) -> MicrovmState {
     // Create a diff snapshot
-    let (snapshot_file, _) = verify_create_snapshot(true, pci_enabled, false);
+    let (snapshot_file, _) = verify_create_snapshot(SnapshotType::Diff, pci_enabled, false);
 
     // Deserialize the microVM state.
     snapshot_file.as_file().seek(SeekFrom::Start(0)).unwrap();
@@ -1140,7 +1145,7 @@ fn get_microvm_state_from_snapshot(pci_enabled: bool) -> MicrovmState {
 }
 
 fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &str) {
-    let (snapshot_file, memory_file) = verify_create_snapshot(false, false, false);
+    let (snapshot_file, memory_file) = verify_create_snapshot(SnapshotType::Full, false, false);
 
     let mut event_manager = EventManager::new().unwrap();
     let empty_seccomp_filters = get_empty_filters();

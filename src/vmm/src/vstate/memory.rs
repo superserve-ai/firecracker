@@ -189,12 +189,12 @@ impl<'a> GuestMemorySlot<'a> {
         words.iter().all(|&w| w == 0)
     }
 
-    /// Writes the whole slot except the pages of the sorted guest `discarded` ranges that
+    /// Writes the whole slot except the pages of the sorted guest address ranges that
     /// still read all zero, which are seeked over.
-    fn dump_skipping_discarded<T: WriteVolatile + std::io::Seek>(
+    fn dump_skipping_zero_pages<T: WriteVolatile + std::io::Seek>(
         &self,
         writer: &mut T,
-        discarded: &[(u64, u64)],
+        scan_ranges: &[(u64, u64)],
         page_size: usize,
     ) -> Result<(), MemoryError> {
         let base = self.guest_addr.raw_value();
@@ -213,8 +213,8 @@ impl<'a> GuestMemorySlot<'a> {
             *done = run.1;
             Ok::<(), MemoryError>(())
         };
-        let first = discarded.partition_point(|&(addr, len)| addr + len <= base);
-        for &(addr, len) in &discarded[first..] {
+        let first = scan_ranges.partition_point(|&(addr, len)| addr + len <= base);
+        for &(addr, len) in &scan_ranges[first..] {
             if addr >= end {
                 break;
             }
@@ -937,12 +937,21 @@ where
     fn mark_dirty(&self, addr: GuestAddress, len: usize);
 
     /// Dumps all contents of GuestMemoryMmap to a writer, seeking over the all-zero pages
-    /// of the sorted guest `discarded` ranges.
+    /// of the supplied sorted guest address ranges.
     fn dump<T: WriteVolatile + std::io::Seek>(
         &self,
         writer: &mut T,
-        discarded: &[(u64, u64)],
+        scan_ranges: &[(u64, u64)],
     ) -> Result<(), MemoryError>;
+
+    /// Leaves every verified zero page unwritten. The destination must already
+    /// read as zero over the full logical length of the dump.
+    fn dump_sparse<T: WriteVolatile + std::io::Seek>(
+        &self,
+        writer: &mut T,
+    ) -> Result<(), MemoryError> {
+        self.dump(writer, &[(0, u64::MAX)])
+    }
 
     /// Dumps all pages of GuestMemoryMmap present in `dirty_bitmap` to a writer.
     ///
@@ -1057,7 +1066,7 @@ impl GuestMemoryExtension for GuestMemoryMmap {
     fn dump<T: WriteVolatile + std::io::Seek>(
         &self,
         writer: &mut T,
-        discarded: &[(u64, u64)],
+        scan_ranges: &[(u64, u64)],
     ) -> Result<(), MemoryError> {
         self.iter()
             .flat_map(|region| region.slots())
@@ -1065,13 +1074,13 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                 if !plugged {
                     let ilen = i64::try_from(mem_slot.slice.len()).unwrap();
                     writer.seek(SeekFrom::Current(ilen)).unwrap();
-                } else if discarded.is_empty() {
+                } else if scan_ranges.is_empty() {
                     writer
                         .write_all_volatile(&mem_slot.slice)
                         .map_err(|e| MemoryError::WriteMemory(e.into()))?;
                 } else {
                     let page_size = get_page_size().map_err(MemoryError::PageSize)?;
-                    mem_slot.dump_skipping_discarded(writer, discarded, page_size)?;
+                    mem_slot.dump_skipping_zero_pages(writer, scan_ranges, page_size)?;
                 }
                 Ok(())
             })
@@ -1222,7 +1231,7 @@ impl GuestMemoryExtension for GuestMemoryMmap {
         for region in self.iter() {
             let discarded = region.discarded.lock().unwrap();
             let Some(bits) = discarded.as_ref().and_then(|d| match snapshot_type {
-                SnapshotType::Full => Some(&d.all),
+                SnapshotType::Full | SnapshotType::SparseFull => Some(&d.all),
                 SnapshotType::Diff => d.pending.as_ref(),
             }) else {
                 continue;
@@ -1528,6 +1537,37 @@ mod tests {
             file.read_exact(&mut back).unwrap();
             assert_eq!(back, ones);
         }
+    }
+
+    #[test]
+    fn test_sparse_full_preserves_bytes_and_trailing_holes() {
+        let ps = get_page_size().unwrap();
+        let addr = GuestAddress(0x1_0000_0000);
+        let regions = anonymous(
+            [(GuestAddress(0), 4 * ps), (addr, 4 * ps)].into_iter(),
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        let memory = into_region_ext(regions);
+        memory.write(&[7], GuestAddress(ps as u64 - 1)).unwrap();
+        memory.write(&[9], addr).unwrap();
+
+        let mut reference = TempFile::new().unwrap().into_file();
+        memory.dump(&mut reference, &[]).unwrap();
+        let mut sparse = TempFile::new().unwrap().into_file();
+        sparse.set_len((8 * ps) as u64).unwrap();
+        memory.dump_sparse(&mut sparse).unwrap();
+        assert_eq!(sparse.stream_position().unwrap(), (8 * ps) as u64);
+        assert_eq!(sparse.metadata().unwrap().blocks() * 512, (2 * ps) as u64);
+
+        let read = |mut f: std::fs::File| {
+            f.rewind().unwrap();
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        assert_eq!(read(sparse), read(reference));
     }
 
     #[test]
