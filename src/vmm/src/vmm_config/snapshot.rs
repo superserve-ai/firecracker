@@ -18,6 +18,8 @@ pub enum SnapshotType {
     /// Full snapshot.
     #[default]
     Full,
+    /// Full snapshot that leaves verified zero pages sparse in a fresh memory image.
+    SparseFull,
 }
 
 /// Specifies the method through which guest memory will get populated when

@@ -50,6 +50,7 @@ use vmm_sys_util::eventfd::EventFd;
 /// `LoadSnapshot` accepts `mem_backend.transparent_huge_pages`, likewise.
 /// balloon-free-page-snapshot: snapshots preserve balloon-reported zero pages as sparse
 /// extents, including across incremental snapshots.
+/// sparse-full-snapshot: `CreateSnapshot` accepts the `SparseFull` snapshot type.
 /// hole-huge-pages: `LoadSnapshot` accepts `mem_backend.hole_huge_pages`, likewise.
 pub(crate) const CAPABILITIES: &[&str] = &[
     "serial-console-cap",
@@ -65,6 +66,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "transparent-huge-pages",
     "hole-huge-pages",
     "balloon-free-page-snapshot",
+    "sparse-full-snapshot",
 ];
 
 /// Structure associated with the API server implementation.
@@ -193,7 +195,7 @@ impl ApiServer {
     ) -> Response {
         let metric_with_action = match *vmm_action {
             VmmAction::CreateSnapshot(ref params) => match params.snapshot_type {
-                SnapshotType::Full => Some((
+                SnapshotType::Full | SnapshotType::SparseFull => Some((
                     &METRICS.latencies_us.full_create_snapshot,
                     "create full snapshot",
                 )),

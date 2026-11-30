@@ -1692,9 +1692,12 @@ definitions:
         enum:
           - Full
           - Diff
+          - SparseFull
         description:
-          Type of snapshot to create. It is optional and by default, a full
-          snapshot is created.
+          Defaults to Full. SparseFull creates a standalone full snapshot, leaving
+          all-zero pages unwritten in a new or truncated memory file. An existing
+          file of the expected size uses the ordinary full writer. Support is
+          advertised by the sparse-full-snapshot capability.
       block_delta_dir:
         type: string
         description:

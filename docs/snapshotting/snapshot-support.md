@@ -291,6 +291,14 @@ Details about the required and optional fields can be found in the
 - The separate block device file components of the snapshot have to be handled
   by the user.
 
+For workloads with mostly empty RAM, a client can request
+`"snapshot_type": "SparseFull"` when `GET /version` advertises
+`sparse-full-snapshot`. Firecracker checks each plugged page and skips writes
+for pages containing only zeros when the destination memory file is new or
+has been truncated. A same-size destination uses the ordinary full writer.
+The resulting memory file has the full logical length and uses the same restore
+API as a `Full` snapshot.
+
 #### Creating diff snapshots
 
 For creating a diff snapshot, you should use the same API command, but with

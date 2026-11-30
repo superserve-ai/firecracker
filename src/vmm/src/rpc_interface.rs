@@ -912,7 +912,7 @@ impl RuntimeApiController {
         create_snapshot(&mut locked_vmm, &vm_info, create_params)?;
 
         match create_params.snapshot_type {
-            SnapshotType::Full => {
+            SnapshotType::Full | SnapshotType::SparseFull => {
                 let elapsed_time_us = update_metric_with_elapsed_time(
                     &METRICS.latencies_us.vmm_full_create_snapshot,
                     create_start_us,
