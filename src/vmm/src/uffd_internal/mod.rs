@@ -1117,6 +1117,12 @@ fn mmap_snapshot(path: &Path) -> std::io::Result<SnapshotMmap> {
     if addr == libc::MAP_FAILED {
         return Err(std::io::Error::last_os_error());
     }
+    // Snapshot faults and explicit prefetch select the pages to read.
+    // SAFETY: `addr` is page-aligned and `size` is the valid mapping just created.
+    // This is advisory: an unsupported hint must not fail an otherwise valid mapping.
+    unsafe {
+        let _ = libc::madvise(addr, size, libc::MADV_RANDOM);
+    }
     Ok(SnapshotMmap {
         addr: addr.cast(),
         size,
@@ -2162,6 +2168,37 @@ pub fn config_from_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_mapping_disables_implicit_readahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(crate::arch::host_page_size() as u64)
+            .unwrap();
+        let map = mmap_snapshot(&path).unwrap();
+
+        // Check the kernel's policy on this mapping, independent of disk/cache timing.
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let header = format!("{:x}-", map.addr as usize);
+        let mut entry = smaps.lines().skip_while(|line| !line.starts_with(&header));
+        assert!(entry.next().is_some(), "snapshot mapping missing from smaps");
+        let flags = entry
+            .take_while(|line| {
+                !line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .contains('-')
+            })
+            .find_map(|line| line.strip_prefix("VmFlags:"))
+            .expect("snapshot mapping must have VmFlags");
+        assert!(
+            flags.split_whitespace().any(|flag| flag == "rr"),
+            "snapshot mapping must request random reads: {flags}"
+        );
+    }
 
     #[test]
     fn presence_bitmap_set_and_query() {
