@@ -449,7 +449,7 @@
                         "index": 1,
                         "type": "dword",
                         "op": "eq",
-                        "val": 3224773635,
+                        "val": 3223890435,
                         "comment": "UFFDIO_COPY"
                     }
                 ]
@@ -462,7 +462,7 @@
                         "index": 1,
                         "type": "dword",
                         "op": "eq",
-                        "val": 2148611585,
+                        "val": 2148575745,
                         "comment": "UFFDIO_UNREGISTER"
                     }
                 ]

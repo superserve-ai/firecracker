@@ -7,7 +7,10 @@ import os
 import platform
 from pathlib import Path
 
+import pytest
+
 from framework import utils
+from host_tools.cargo_build import gcc_compile
 
 ARCH = platform.machine()
 
@@ -40,6 +43,47 @@ def _get_basic_syscall_list():
         sys_list += ["ppoll"]
 
     return sys_list
+
+
+@pytest.mark.skipif(ARCH != "x86_64", reason="Checks the x86_64 VMM ioctl policy")
+def test_vmm_uffd_ioctl_requests_match_linux_headers(tmp_path):
+    """Match the VMM's UFFD request arguments to the Linux UAPI."""
+    source = tmp_path / "uffd_ioctl_requests.c"
+    binary = tmp_path / "uffd_ioctl_requests"
+    source.write_text(
+        """
+#include <sys/ioctl.h>
+#include <linux/userfaultfd.h>
+#include <stdio.h>
+
+int main(void) {
+    printf("%lu %lu\\n", (unsigned long)UFFDIO_COPY,
+           (unsigned long)UFFDIO_UNREGISTER);
+    return 0;
+}
+""",
+        encoding="ascii",
+    )
+    gcc_compile(source, binary)
+    values = utils.check_output([str(binary)], shell=False).stdout.split()
+    assert len(values) == 2
+    requests = dict(zip(("UFFDIO_COPY", "UFFDIO_UNREGISTER"), map(int, values)))
+    policy_path = (
+        Path(__file__).resolve().parents[3]
+        / "resources/seccomp/x86_64-unknown-linux-musl.json"
+    )
+    policy = json.loads(policy_path.read_text(encoding="ascii"))
+    for name, request in requests.items():
+        rules = [
+            rule
+            for rule in policy["vmm"]["filter"]
+            if rule["syscall"] == "ioctl"
+            and any(arg.get("comment") == name for arg in rule.get("args", []))
+        ]
+        assert len(rules) == 1, f"Expected one VMM rule for {name}"
+        assert rules[0]["args"] == [
+            {"index": 1, "type": "dword", "op": "eq", "val": request, "comment": name}
+        ]
 
 
 def test_seccomp_ls(bin_seccomp_paths, seccompiler):
