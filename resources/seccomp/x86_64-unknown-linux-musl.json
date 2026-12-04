@@ -27,6 +27,26 @@
                 "syscall": "open"
             },
             {
+                "syscall": "openat",
+                "comment": "glibc reads /proc/sys/vm/overcommit_memory when deallocating a large Rust allocation. Pathnames cannot be constrained by seccomp; allow only its observed read-only, close-on-exec form.",
+                "args": [
+                    {
+                        "index": 0,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4294967196,
+                        "comment": "AT_FDCWD (-100), compared as the low 32 bits of the int argument"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 524288,
+                        "comment": "O_RDONLY | O_CLOEXEC"
+                    }
+                ]
+            },
+            {
                 "syscall": "read"
             },
             {
@@ -449,7 +469,7 @@
                         "index": 1,
                         "type": "dword",
                         "op": "eq",
-                        "val": 3224773635,
+                        "val": 3223890435,
                         "comment": "UFFDIO_COPY"
                     }
                 ]
@@ -462,7 +482,7 @@
                         "index": 1,
                         "type": "dword",
                         "op": "eq",
-                        "val": 2148611585,
+                        "val": 2148575745,
                         "comment": "UFFDIO_UNREGISTER"
                     }
                 ]
