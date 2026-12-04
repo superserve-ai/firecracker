@@ -2007,11 +2007,14 @@ fn prefetch_one(
         None => return,
     };
     let page_offset_in_region = (offset - region.offset) & !((page_size as u64) - 1);
-    backing.note_access(region.offset + page_offset_in_region);
+    let file_offset = region.offset + page_offset_in_region;
+    backing.note_access(file_offset);
     let dst = (region.base_host_virt_addr + page_offset_in_region) as *mut libc::c_void;
     // Layered: resolve the page to the overlay or base. `region.offset +
     // page_offset_in_region` is bounded by the region's file extent.
-    let src = backing.src_ptr(region.offset + page_offset_in_region) as *const libc::c_void;
+    let source = backing.source(file_offset);
+    source.prefetch_requested_span(file_offset, page_size);
+    let src = source.src_ptr(file_offset) as *const libc::c_void;
     // SAFETY: same constraints as in `serve_pagefault` — src within snapshot mmap, dst
     // within a region registered with this UFFD.
     let res = unsafe { uffd.copy(src, dst, page_size, true) };
@@ -2072,10 +2075,13 @@ fn serve_pagefault(
         }
     };
     let offset = page_addr - region.base_host_virt_addr;
-    backing.note_access(region.offset + offset);
+    let file_offset = region.offset + offset;
+    backing.note_access(file_offset);
     // Layered: resolve the page to the overlay or base. `region.offset + offset` is
     // bounded above by `region.size`, so it is in bounds for either mmap.
-    let src = backing.src_ptr(region.offset + offset) as *const libc::c_void;
+    let source = backing.source(file_offset);
+    source.prefetch_requested_span(file_offset, page_size);
+    let src = source.src_ptr(file_offset) as *const libc::c_void;
     let dst = page_addr as *mut libc::c_void;
 
     // SAFETY: `src` is within the snapshot mmap; `dst` is within a region registered with
@@ -2421,6 +2427,21 @@ mod tests {
         assert_eq!(map.requested_prefetch_range(u64::MAX, 2 * hp), None);
         map.prefetch_requested_span((2 * hp) as u64, 4 * hp);
         assert!(mapping_uses_random_reads(&map));
+
+        // A single guest huge page still spans many host pages and needs the hint.
+        let huge_page = 2 * 1024 * 1024;
+        let huge_file = tempfile::NamedTempFile::new().unwrap();
+        huge_file.as_file().set_len((4 * huge_page) as u64).unwrap();
+        let huge_map = mmap_snapshot(huge_file.path()).unwrap();
+        for block in [0, 4, 8, 12, 16, 20, 24, 28] {
+            huge_map.note_access((block * hp) as u64, hp);
+        }
+        assert_eq!(
+            huge_map.requested_prefetch_range(huge_page as u64, huge_page),
+            Some((huge_page, huge_page))
+        );
+        huge_map.prefetch_requested_span(huge_page as u64, huge_page);
+        assert!(mapping_uses_random_reads(&huge_map));
     }
 
     fn mapping_uses_random_reads(map: &SnapshotMmap) -> bool {
