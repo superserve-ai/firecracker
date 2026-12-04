@@ -8,6 +8,7 @@
 //! file. The snapshot is mapped `MAP_PRIVATE` without `MAP_POPULATE` so pages stay
 //! demand-paged from disk.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
@@ -839,11 +840,11 @@ fn start_warmer(
 ) -> std::io::Result<(Precopy, (Arc<AtomicBool>, thread::JoinHandle<()>))> {
     // Mapped here: the warmer's seccomp filter does not allow file-backed mmap.
     let (base, present) = match base {
-        Some((path, present)) => (Some(mmap_snapshot(path)?), Some(present)),
+        Some((path, present)) => (Some(mmap_snapshot_for_warmer(path)?), Some(present)),
         None => (None, None),
     };
     let source = Backing {
-        overlay: mmap_snapshot(overlay_path)?,
+        overlay: mmap_snapshot_for_warmer(overlay_path)?,
         base,
         present,
         page_size,
@@ -1072,17 +1073,115 @@ fn precopy(
     Some((copied, skipped, None))
 }
 
+#[derive(Clone, Copy, Default)]
+struct SnapshotAccess {
+    recent: [Option<u64>; 8],
+    next: usize,
+    adjacent_hits: u8,
+    consecutive_misses: u8,
+}
+
 struct SnapshotMmap {
     addr: *const u8,
     size: usize,
     // The mapped inode, so a hole scan reads the same file the mapping serves even
     // if the path is replaced after the mmap.
     file: std::fs::File,
+    adaptive_read_ahead: bool,
+    random_read_ahead: Cell<bool>,
+    access: Cell<SnapshotAccess>,
 }
 
-// SAFETY: the mapping is read-only and owned exclusively by the handler thread; no
-// concurrent mutation is possible across threads.
+// SAFETY: the mapping and its read-ahead state have one owner, moved into the handler
+// or warmer thread; they are never accessed concurrently across threads.
 unsafe impl Send for SnapshotMmap {}
+
+impl SnapshotMmap {
+    fn src_ptr(&self, file_offset: u64) -> *const u8 {
+        debug_assert!((file_offset as usize) < self.size);
+        // SAFETY: setup and the caller's region bounds keep this offset in the mapping.
+        unsafe { self.addr.add(file_offset as usize) }
+    }
+
+    fn note_access(&self, offset: u64, block_size: usize) {
+        if !self.adaptive_read_ahead {
+            return;
+        }
+        let block = offset / block_size as u64;
+        let mut access = self.access.get();
+        let mut adjacent = false;
+        for previous in access.recent.iter().flatten() {
+            if *previous == block {
+                return;
+            }
+            adjacent |= previous.abs_diff(block) == 1;
+        }
+        access.recent[access.next] = Some(block);
+        access.next = (access.next + 1) % access.recent.len();
+        access.adjacent_hits = ((access.adjacent_hits << 1) | u8::from(adjacent)) & 0b1111;
+        access.consecutive_misses = if adjacent {
+            0
+        } else {
+            access.consecutive_misses.saturating_add(1).min(8)
+        };
+        self.access.set(access);
+        // Keep normal readahead while access is ambiguous. Two nearby hits in
+        // four accesses recognize interleaved streams; eight misses identify sparsity.
+        let random = if access.adjacent_hits.count_ones() >= 2 {
+            false
+        } else if access.consecutive_misses == 8 {
+            true
+        } else {
+            self.random_read_ahead.get()
+        };
+        if self.random_read_ahead.replace(random) != random {
+            self.advise(if random {
+                libc::MADV_RANDOM
+            } else {
+                libc::MADV_NORMAL
+            });
+        }
+    }
+
+    fn advise(&self, advice: libc::c_int) {
+        // SAFETY: `addr` is page-aligned and the advised range is this live mapping.
+        // Advice is optional; a failed hint must not fail an otherwise valid mapping.
+        unsafe {
+            let _ = libc::madvise(self.addr.cast_mut().cast(), self.size, advice);
+        }
+    }
+
+    fn requested_prefetch_range(&self, file_offset: u64, len: usize) -> Option<(usize, usize)> {
+        if !self.random_read_ahead.get() {
+            return None;
+        }
+        let hp = crate::arch::host_page_size();
+        let offset = usize::try_from(file_offset).ok()?;
+        if len <= hp
+            || !offset.is_multiple_of(hp)
+            || !len.is_multiple_of(hp)
+            || offset.checked_add(len)? > self.size
+        {
+            return None;
+        }
+        Some((offset, len))
+    }
+
+    fn prefetch_requested_span(&self, file_offset: u64, len: usize) {
+        let Some((offset, len)) = self.requested_prefetch_range(file_offset, len) else {
+            return;
+        };
+        // Coalesce source faults only for bytes this copy already needs.
+        // SAFETY: the checked range is host-page-aligned and lies in this live mapping.
+        unsafe {
+            let _ = libc::madvise(
+                self.addr.add(offset).cast_mut().cast(),
+                len,
+                libc::MADV_WILLNEED,
+            );
+        }
+    }
+}
 
 impl Drop for SnapshotMmap {
     fn drop(&mut self) {
@@ -1098,6 +1197,14 @@ impl Drop for SnapshotMmap {
 }
 
 fn mmap_snapshot(path: &Path) -> std::io::Result<SnapshotMmap> {
+    mmap_snapshot_with_policy(path, true)
+}
+
+fn mmap_snapshot_for_warmer(path: &Path) -> std::io::Result<SnapshotMmap> {
+    mmap_snapshot_with_policy(path, false)
+}
+
+fn mmap_snapshot_with_policy(path: &Path, adaptive_read_ahead: bool) -> std::io::Result<SnapshotMmap> {
     let file = std::fs::File::open(path)?;
     let size = file.metadata()?.len() as usize;
     // MAP_POPULATE intentionally omitted so pages stay demand-paged from the file.
@@ -1117,10 +1224,15 @@ fn mmap_snapshot(path: &Path) -> std::io::Result<SnapshotMmap> {
     if addr == libc::MAP_FAILED {
         return Err(std::io::Error::last_os_error());
     }
+    // Preserve normal readahead until the demand pattern establishes sparsity.
+    // The warmer reads contiguous chunks on a separate, fixed-normal mapping.
     Ok(SnapshotMmap {
         addr: addr.cast(),
         size,
         file,
+        adaptive_read_ahead,
+        random_read_ahead: Cell::new(false),
+        access: Cell::new(SnapshotAccess::default()),
     })
 }
 
@@ -1501,10 +1613,22 @@ struct Backing {
 }
 
 impl Backing {
+    fn note_access(&self, offset: u64) {
+        let block_size = self.fault_around.max(self.page_size);
+        self.overlay.note_access(offset, block_size);
+        if let Some(base) = &self.base {
+            base.note_access(offset, block_size);
+        }
+    }
+
     /// Source pointer for the page at `file_offset`: the overlay if the page is
     /// present there (or there is no base), else the base. The two layers are the
     /// same logical size, so `file_offset` is in bounds for whichever is chosen.
     fn src_ptr(&self, file_offset: u64) -> *const u8 {
+        self.source(file_offset).src_ptr(file_offset)
+    }
+
+    fn source(&self, file_offset: u64) -> &SnapshotMmap {
         // setup() validates both mmaps cover all guest RAM and callers pass an in-region
         // offset; assert it so any future misuse outside setup is caught in debug builds.
         debug_assert!(
@@ -1515,12 +1639,10 @@ impl Backing {
             debug_assert!((file_offset as usize) < base.size, "base offset out of bounds");
             let page_idx = (file_offset / self.page_size as u64) as usize;
             if !present.is_set(page_idx) {
-                // SAFETY: file_offset < total guest mem size <= base mmap size.
-                return unsafe { base.addr.add(file_offset as usize) };
+                return base;
             }
         }
-        // SAFETY: file_offset < total guest mem size <= overlay mmap size.
-        unsafe { self.overlay.addr.add(file_offset as usize) }
+        &self.overlay
     }
 }
 
@@ -1885,10 +2007,14 @@ fn prefetch_one(
         None => return,
     };
     let page_offset_in_region = (offset - region.offset) & !((page_size as u64) - 1);
+    let file_offset = region.offset + page_offset_in_region;
+    backing.note_access(file_offset);
     let dst = (region.base_host_virt_addr + page_offset_in_region) as *mut libc::c_void;
     // Layered: resolve the page to the overlay or base. `region.offset +
     // page_offset_in_region` is bounded by the region's file extent.
-    let src = backing.src_ptr(region.offset + page_offset_in_region) as *const libc::c_void;
+    let source = backing.source(file_offset);
+    source.prefetch_requested_span(file_offset, page_size);
+    let src = source.src_ptr(file_offset) as *const libc::c_void;
     // SAFETY: same constraints as in `serve_pagefault` — src within snapshot mmap, dst
     // within a region registered with this UFFD.
     let res = unsafe { uffd.copy(src, dst, page_size, true) };
@@ -1949,9 +2075,13 @@ fn serve_pagefault(
         }
     };
     let offset = page_addr - region.base_host_virt_addr;
+    let file_offset = region.offset + offset;
+    backing.note_access(file_offset);
     // Layered: resolve the page to the overlay or base. `region.offset + offset` is
     // bounded above by `region.size`, so it is in bounds for either mmap.
-    let src = backing.src_ptr(region.offset + offset) as *const libc::c_void;
+    let source = backing.source(file_offset);
+    source.prefetch_requested_span(file_offset, page_size);
+    let src = source.src_ptr(file_offset) as *const libc::c_void;
     let dst = page_addr as *mut libc::c_void;
 
     // SAFETY: `src` is within the snapshot mmap; `dst` is within a region registered with
@@ -2005,6 +2135,7 @@ fn fault_around(
     })?;
     let region_end = region.base_host_virt_addr + region.size as u64;
     let file_off = |a: u64| region.offset + (a - region.base_host_virt_addr);
+    backing.note_access(file_off(page_addr));
     let source = |a: u64| match &backing.present {
         Some(p) if backing.base.is_some() => p.is_set((file_off(a) / ps) as usize),
         _ => true,
@@ -2027,8 +2158,11 @@ fn fault_around(
     // run, contiguous there, and the destinations in a region registered with this
     // UFFD, each for the length given.
     let copy = |from: u64, to: u64| {
-        let src = backing.src_ptr(file_off(from)).cast::<libc::c_void>();
+        let offset = file_off(from);
         let len = (to - from) as usize;
+        let source = backing.source(offset);
+        source.prefetch_requested_span(offset, len);
+        let src = source.src_ptr(offset).cast::<libc::c_void>();
         match unsafe { uffd.copy(src, from as *mut libc::c_void, len, true) } {
             Ok(c) => Some(c as u64 / ps),
             Err(UffdCrateError::PartiallyCopied(c)) if c > 0 && c < len => Some(c as u64 / ps),
@@ -2162,6 +2296,175 @@ pub fn config_from_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_mapping_starts_with_normal_readahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(crate::arch::host_page_size() as u64)
+            .unwrap();
+        let map = mmap_snapshot(&path).unwrap();
+        assert!(!mapping_uses_random_reads(&map));
+    }
+
+    #[test]
+    fn layered_snapshot_mappings_adapt_readahead_to_access_blocks() {
+        let hp = crate::arch::host_page_size();
+        let block_size = 16 * hp;
+        let dir = tempfile::tempdir().unwrap();
+        let overlay_path = dir.path().join("mem.diff");
+        let base_path = dir.path().join("mem.snap");
+        for path in [&overlay_path, &base_path] {
+            std::fs::File::create(path)
+                .unwrap()
+                .set_len((128 * block_size) as u64)
+                .unwrap();
+        }
+        let backing = Backing {
+            overlay: mmap_snapshot(&overlay_path).unwrap(),
+            base: Some(mmap_snapshot(&base_path).unwrap()),
+            present: Some(Arc::new(PresenceBitmap::with_pages(128 * 16))),
+            page_size: hp,
+            fault_around: block_size,
+        };
+        let check = |random| {
+            assert_eq!(mapping_uses_random_reads(&backing.overlay), random);
+            assert_eq!(
+                mapping_uses_random_reads(backing.base.as_ref().unwrap()),
+                random
+            );
+        };
+        check(false);
+        backing.note_access(0);
+        // Further faults in one fault-around block must not advance the pattern.
+        for page in 0..8 {
+            backing.note_access((page * hp) as u64);
+            check(false);
+        }
+        for (i, block) in [4, 8, 12, 16, 20, 24, 28].into_iter().enumerate() {
+            backing.note_access((block * block_size) as u64);
+            check(i == 6);
+        }
+        backing.note_access((29 * block_size) as u64);
+        check(true);
+        for page in 0..8 {
+            backing.note_access((29 * block_size + page * hp) as u64);
+            check(true);
+        }
+        backing.note_access((30 * block_size) as u64);
+        check(false);
+        for (i, block) in [40, 44, 48, 52, 56, 60, 64, 68].into_iter().enumerate() {
+            backing.note_access((block * block_size) as u64);
+            check(i == 7);
+        }
+    }
+
+    #[test]
+    fn interleaved_sequential_streams_keep_normal_readahead() {
+        let block_size = 16 * crate::arch::host_page_size();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len((128 * block_size) as u64).unwrap();
+        let map = mmap_snapshot(file.path()).unwrap();
+        for block in [0, 64, 1, 65, 2, 66, 3, 67, 4, 68, 5, 69, 6, 70, 7, 71] {
+            map.note_access((block * block_size) as u64, block_size);
+            assert!(!mapping_uses_random_reads(&map));
+        }
+    }
+
+    #[test]
+    fn isolated_adjacent_hits_keep_sparse_readahead_random() {
+        let hp = crate::arch::host_page_size();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len((128 * hp) as u64).unwrap();
+        let map = mmap_snapshot(file.path()).unwrap();
+        for block in [0, 4, 8, 12, 16, 20, 24, 28] {
+            map.note_access((block * hp) as u64, hp);
+        }
+        assert!(mapping_uses_random_reads(&map));
+        for block in [40, 41, 48, 56, 64, 65, 72, 80, 88, 89] {
+            map.note_access((block * hp) as u64, hp);
+            assert!(mapping_uses_random_reads(&map));
+        }
+    }
+
+    #[test]
+    fn warmer_snapshot_mapping_keeps_normal_readahead() {
+        let hp = crate::arch::host_page_size();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len((64 * hp) as u64).unwrap();
+        let map = mmap_snapshot_for_warmer(file.path()).unwrap();
+        assert!(!mapping_uses_random_reads(&map));
+        for block in [0, 4, 8, 12, 16, 20, 24, 28, 29, 30] {
+            map.note_access((block * hp) as u64, hp);
+            assert!(!mapping_uses_random_reads(&map));
+        }
+    }
+
+    #[test]
+    fn requested_span_prefetch_is_bounded_to_random_mappings() {
+        let hp = crate::arch::host_page_size();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len((64 * hp) as u64).unwrap();
+        let map = mmap_snapshot(file.path()).unwrap();
+        assert_eq!(map.requested_prefetch_range((2 * hp) as u64, 4 * hp), None);
+        map.prefetch_requested_span((2 * hp) as u64, 4 * hp);
+        assert!(!mapping_uses_random_reads(&map));
+
+        for block in [0, 4, 8, 12, 16, 20, 24, 28] {
+            map.note_access((block * hp) as u64, hp);
+        }
+        assert!(mapping_uses_random_reads(&map));
+        assert_eq!(
+            map.requested_prefetch_range((2 * hp) as u64, 4 * hp),
+            Some((2 * hp, 4 * hp))
+        );
+        assert_eq!(map.requested_prefetch_range((2 * hp) as u64, hp), None);
+        assert_eq!(map.requested_prefetch_range((2 * hp + 1) as u64, 4 * hp), None);
+        assert_eq!(map.requested_prefetch_range((2 * hp) as u64, 4 * hp + 1), None);
+        assert_eq!(map.requested_prefetch_range((63 * hp) as u64, 2 * hp), None);
+        assert_eq!(map.requested_prefetch_range(u64::MAX, 2 * hp), None);
+        map.prefetch_requested_span((2 * hp) as u64, 4 * hp);
+        assert!(mapping_uses_random_reads(&map));
+
+        // A single guest huge page still spans many host pages and needs the hint.
+        let huge_page = 2 * 1024 * 1024;
+        let huge_file = tempfile::NamedTempFile::new().unwrap();
+        huge_file.as_file().set_len((4 * huge_page) as u64).unwrap();
+        let huge_map = mmap_snapshot(huge_file.path()).unwrap();
+        for block in [0, 4, 8, 12, 16, 20, 24, 28] {
+            huge_map.note_access((block * hp) as u64, hp);
+        }
+        assert_eq!(
+            huge_map.requested_prefetch_range(huge_page as u64, huge_page),
+            Some((huge_page, huge_page))
+        );
+        huge_map.prefetch_requested_span(huge_page as u64, huge_page);
+        assert!(mapping_uses_random_reads(&huge_map));
+    }
+
+    fn mapping_uses_random_reads(map: &SnapshotMmap) -> bool {
+        // Check the kernel's policy on this mapping, independent of disk/cache timing.
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let header = format!("{:x}-", map.addr as usize);
+        let mut entry = smaps.lines().skip_while(|line| !line.starts_with(&header));
+        assert!(
+            entry.next().is_some(),
+            "snapshot mapping missing from smaps"
+        );
+        let flags = entry
+            .take_while(|line| {
+                !line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .contains('-')
+            })
+            .find_map(|line| line.strip_prefix("VmFlags:"))
+            .expect("snapshot mapping must have VmFlags");
+        flags.split_whitespace().any(|flag| flag == "rr")
+    }
 
     #[test]
     fn presence_bitmap_set_and_query() {
