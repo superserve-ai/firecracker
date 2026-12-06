@@ -194,6 +194,60 @@ jobs:
             --skip test_build_microvm \
             --skip test_build_and_boot_microvm
 
+
+  candidate-profile:
+    name: Exact candidate tools and synthetic snapshots
+    # This retained PR artifact is a bounded qualification input, not a release
+    # dependency: it must not make future branch/tag builds depend on its expiry.
+    if: github.event_name == 'pull_request' && github.event.pull_request.number == 48
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 76f968ebd0abf232aa89c2e7ef4be883fbae4e7b
+          path: candidate-source
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '15978080999'
+          run-id: '47625914846'
+          github-token: ${{ github.token }}
+          path: candidate-artifact
+          merge-multiple: true
+      - name: Install fixture build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential clang libclang-dev libseccomp-dev pkg-config python3
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain 1.93.0 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Require native KVM fixture support
+        run: |
+          test "$(uname -m)" = x86_64
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Qualify original candidate bytes
+        run: |
+          tools/test-verification-tools-release.sh --qualify-candidate \
+            candidate-source candidate-artifact "$RUNNER_TEMP/candidate-profile-output"
+      - name: Retain synthetic qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-profile-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate-profile-output
+          if-no-files-found: warn
+          retention-days: 30
+
   # Run artifacts expire and are awkward to fetch from elsewhere, so a tagged
   # build also publishes a release: a permanent, versioned URL a deployment can
   # install from and verify against. Separate job because the build container
