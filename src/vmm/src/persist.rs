@@ -12,6 +12,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -37,16 +38,15 @@ use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::snapshot::{
-    CreateSnapshotParams, LoadSnapshotParams, MemBackendType,
+    CreateSnapshotParams, LoadSnapshotParams, MemBackendType, SnapshotType,
 };
 use crate::vstate::kvm::KvmState;
-use crate::vstate::vm::DiffDump;
 use crate::vstate::memory::{
     self, GuestAddress, GuestMemory, GuestMemoryExtension, GuestMemoryState, GuestRegionMmap,
     GuestRegionType, MemoryError,
 };
 use crate::vstate::vcpu::{VcpuSendEventError, VcpuState};
-use crate::vstate::vm::{VmError, VmState};
+use crate::vstate::vm::{DiffDump, DumpStats, VmError, VmState};
 use crate::{EventManager, Vmm, VmmError, vstate};
 
 /// Holds information related to the VM that is not part of VmState.
@@ -212,12 +212,67 @@ fn consume_dirty_tracking_generation(
 /// with no operational benefit.
 pub const SNAPSHOT_VERSION: Version = Version::new(9, 0, 0);
 
+/// Where one snapshot's time went, logged as a single `snapshot_phases` line.
+#[derive(Debug, Default)]
+struct SnapshotPhases {
+    /// Session check, overlay flatten and `save_state`.
+    prep: Duration,
+    /// vmstate open + serialize + write + flush, after zeroing its overlay side-car.
+    vmstate: Duration,
+    /// vmstate `sync_all`.
+    vmstate_fsync: Duration,
+    /// Overlay and presence side-car reads, derivation and durable writes.
+    sidecar: Duration,
+    /// Resident-pages scan and side-car write, when requested.
+    resident: Duration,
+    /// Block device delta files, when requested.
+    block_delta: Duration,
+    mem: DumpStats,
+    total: Duration,
+}
+
+impl SnapshotPhases {
+    fn log_and_record(&self, snapshot_type: SnapshotType, page_size: usize) {
+        use crate::logger::{METRICS, StoreMetric};
+        let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        let m = &METRICS.latencies_us;
+        m.vmm_snapshot_vmstate.store(us(self.vmstate));
+        m.vmm_snapshot_vmstate_fsync.store(us(self.vmstate_fsync));
+        m.vmm_snapshot_mem_dump.store(us(self.mem.dump));
+        m.vmm_snapshot_mem_fsync.store(us(self.mem.fsync));
+        info!("{}", self.line(snapshot_type, page_size));
+    }
+
+    fn line(&self, snapshot_type: SnapshotType, page_size: usize) -> String {
+        let us = |d: Duration| d.as_micros();
+        format!(
+            "snapshot_phases type={snapshot_type:?} total_us={} prep_us={} vmstate_us={} \
+             vmstate_fsync_us={} sidecar_us={} resident_us={} dump_us={} mem_fsync_us={} \
+             block_delta_us={} bytes={} pages={} runs={}",
+            us(self.total),
+            us(self.prep),
+            us(self.vmstate),
+            us(self.vmstate_fsync),
+            us(self.sidecar),
+            us(self.resident),
+            us(self.mem.dump),
+            us(self.mem.fsync),
+            us(self.block_delta),
+            self.mem.bytes,
+            self.mem.bytes / page_size as u64,
+            self.mem.runs,
+        )
+    }
+}
+
 /// Creates a Microvm snapshot.
 pub fn create_snapshot(
     vmm: &mut Vmm,
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
 ) -> Result<(), CreateSnapshotError> {
+    let started = Instant::now();
+    let mut phases = SnapshotPhases::default();
     if params.flatten && params.block_delta_dir.is_none() {
         return Err(CreateSnapshotError::FlattenRequiresDeltaDir);
     }
@@ -244,8 +299,9 @@ pub fn create_snapshot(
     let microvm_state = vmm
         .save_state(vm_info)
         .map_err(CreateSnapshotError::MicrovmState)?;
+    phases.prep = started.elapsed();
 
-    snapshot_state_to_file(&microvm_state, &params.snapshot_path)?;
+    snapshot_state_to_file(&microvm_state, &params.snapshot_path, &mut phases)?;
 
     // Ensure the in-process UFFD handler has drained any kernel-queued events before the
     // memory dump runs concurrently with it.
@@ -263,6 +319,7 @@ pub fn create_snapshot(
     // save leaves a 0-byte sentinel rather than a fresh memory file next to a
     // stale bitmap (same discipline as the vmstate `.overlay` side-car above).
     let page_size = crate::arch::host_page_size();
+    let sidecar_started = Instant::now();
     let memory_file = std::fs::metadata(&params.mem_file_path).ok();
     let prior_presence = memory_file.as_ref().and_then(|md| {
         let npages = u64_to_usize(md.len().div_ceil(page_size as u64));
@@ -276,6 +333,7 @@ pub fn create_snapshot(
         &[],
     )
     .map_err(|err| CreateSnapshotError::SnapshotBackingFile("presence_sidecar_zero", err))?;
+    phases.sidecar += sidecar_started.elapsed();
 
     // Blocks plugged since the last snapshot read as zeros unless the guest wrote them, so a
     // diff punches them out of the file rather than writing them. Write them instead when a
@@ -319,7 +377,7 @@ pub fn create_snapshot(
     // leaves one describing another snapshot.
     crate::uffd_internal::clear_resident_sidecar(&params.mem_file_path);
     let resident = params.record_resident.then(|| {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         (vmm.vm.resident_pages(), started.elapsed())
     });
     // A lost presence bitmap makes an old balloon-created zero hole indistinguishable
@@ -335,6 +393,7 @@ pub fn create_snapshot(
         !untrusted_merge,
         has_balloon.then_some(&microvm_state.vm_state.memory),
         untrusted_merge,
+        &mut phases.mem,
     );
     // A failed dump may already have consumed the dirty bits, so a later punch could erase
     // guest writes: hand the fresh blocks back to the dirty bitmap, which dumps their contents.
@@ -348,9 +407,12 @@ pub fn create_snapshot(
     }
     let diff_dump = dumped?;
     if let Some((pages, scan)) = resident {
+        let started = Instant::now();
         record_resident(pages, scan, &params.mem_file_path, page_size);
+        phases.resident = scan + started.elapsed();
     }
 
+    let sidecar_started = Instant::now();
     let md = std::fs::metadata(&params.mem_file_path)
         .map_err(|err| CreateSnapshotError::SnapshotBackingFile("presence_sidecar_stat", err))?;
     let npages = u64_to_usize(md.len().div_ceil(page_size as u64));
@@ -384,9 +446,11 @@ pub fn create_snapshot(
         )
         .map_err(|err| CreateSnapshotError::SnapshotBackingFile("presence_sidecar", err))?,
     }
+    phases.sidecar += sidecar_started.elapsed();
 
     // Write delta files for overlay block devices if a delta directory is specified.
     if let Some(ref delta_dir) = params.block_delta_dir {
+        let started = Instant::now();
         vmm.device_manager
             .write_block_deltas(delta_dir)
             .map_err(|e| {
@@ -395,6 +459,7 @@ pub fn create_snapshot(
                     std::io::Error::new(std::io::ErrorKind::Other, format!("{:?}", e)),
                 )
             })?;
+        phases.block_delta = started.elapsed();
     }
 
     // We need to mark queues as dirty again for all activated devices. The reason we
@@ -406,6 +471,8 @@ pub fn create_snapshot(
     if has_balloon {
         vmm.vm.guest_memory().clear_pending_discards();
     }
+    phases.total = started.elapsed();
+    phases.log_and_record(params.snapshot_type, page_size);
     Ok(())
 }
 
@@ -581,8 +648,10 @@ pub(crate) fn file_ranges(mem: &GuestMemoryState, guest: &[(u64, u64)]) -> Vec<(
 fn snapshot_state_to_file(
     microvm_state: &MicrovmState,
     snapshot_path: &Path,
+    phases: &mut SnapshotPhases,
 ) -> Result<(), CreateSnapshotError> {
     use self::CreateSnapshotError::*;
+    let started = Instant::now();
 
     // Zero side-car before main: a torn save leaves a 0-byte sentinel rather
     // than NEW main + STALE OverlayState. `rename` isn't in the seccomp allowlist.
@@ -601,16 +670,22 @@ fn snapshot_state_to_file(
     snapshot_file
         .flush()
         .map_err(|err| SnapshotBackingFile("flush", err))?;
+    let synced = Instant::now();
+    phases.vmstate = synced - started;
     snapshot_file
         .sync_all()
         .map_err(|err| SnapshotBackingFile("sync_all", err))?;
+    let sidecar = Instant::now();
+    phases.vmstate_fsync = sidecar - synced;
 
     write_overlay_sidecar(microvm_state, snapshot_path).map_err(|err| {
         SnapshotBackingFile(
             "overlay_sidecar",
             io::Error::new(io::ErrorKind::Other, format!("{err}")),
         )
-    })
+    })?;
+    phases.sidecar += sidecar.elapsed();
+    Ok(())
 }
 
 /// Path of the overlay side-car for a given vmstate snapshot path.
@@ -1301,6 +1376,30 @@ fn send_uffd_handshake(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_snapshot_phases_line() {
+        let phases = SnapshotPhases {
+            prep: Duration::from_micros(1),
+            vmstate: Duration::from_micros(2),
+            vmstate_fsync: Duration::from_micros(3),
+            sidecar: Duration::from_micros(4),
+            resident: Duration::from_micros(5),
+            block_delta: Duration::from_micros(6),
+            mem: DumpStats {
+                bytes: 3 * 4096,
+                runs: 2,
+                dump: Duration::from_micros(7),
+                fsync: Duration::from_micros(8),
+            },
+            total: Duration::from_micros(40),
+        };
+        assert_eq!(
+            phases.line(SnapshotType::Diff, 4096),
+            "snapshot_phases type=Diff total_us=40 prep_us=1 vmstate_us=2 vmstate_fsync_us=3 \
+             sidecar_us=4 resident_us=5 dump_us=7 mem_fsync_us=8 block_delta_us=6 bytes=12288 \
+             pages=3 runs=2"
+        );
+    }
 
     #[test]
     fn test_consume_dirty_tracking_generation() {

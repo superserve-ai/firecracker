@@ -626,6 +626,14 @@ pub struct PerformanceMetrics {
     pub vmm_pause_vm: SharedStoreMetric,
     /// Measures the microVM resuming duration, at the VMM level, in microseconds.
     pub vmm_resume_vm: SharedStoreMetric,
+    /// Last snapshot's vmstate serialize + write, in microseconds.
+    pub vmm_snapshot_vmstate: SharedStoreMetric,
+    /// Last snapshot's vmstate fsync, in microseconds.
+    pub vmm_snapshot_vmstate_fsync: SharedStoreMetric,
+    /// Last snapshot's guest memory dump (write loop), in microseconds.
+    pub vmm_snapshot_mem_dump: SharedStoreMetric,
+    /// Last snapshot's memory file fsync, in microseconds.
+    pub vmm_snapshot_mem_fsync: SharedStoreMetric,
 }
 impl PerformanceMetrics {
     /// Const default construction.
@@ -641,6 +649,10 @@ impl PerformanceMetrics {
             vmm_load_snapshot: SharedStoreMetric::new(),
             vmm_pause_vm: SharedStoreMetric::new(),
             vmm_resume_vm: SharedStoreMetric::new(),
+            vmm_snapshot_vmstate: SharedStoreMetric::new(),
+            vmm_snapshot_vmstate_fsync: SharedStoreMetric::new(),
+            vmm_snapshot_mem_dump: SharedStoreMetric::new(),
+            vmm_snapshot_mem_fsync: SharedStoreMetric::new(),
         }
     }
 }
