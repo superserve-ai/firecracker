@@ -667,7 +667,9 @@ fn snapshot_state_to_file(
 
     // Zero side-car before main: a torn save leaves a 0-byte sentinel rather
     // than NEW main + STALE OverlayState. `rename` isn't in the seccomp allowlist.
-    crate::uffd_internal::write_file(&overlay_sidecar_path(snapshot_path), &[], sync)
+    // The block map stays durable even with `skip_fsync`: with the drives flushed
+    // in `prepare_save`, it lets the disk boot fresh if unsynced memory is lost.
+    crate::uffd_internal::write_file_durable(&overlay_sidecar_path(snapshot_path), &[])
         .map_err(|err| SnapshotBackingFile("overlay_sidecar_zero", err))?;
     let started = Instant::now();
     phases.sidecar += started - sidecar_zero;
@@ -693,7 +695,7 @@ fn snapshot_state_to_file(
     let sidecar = Instant::now();
     phases.vmstate_fsync = sidecar - synced;
 
-    write_overlay_sidecar(microvm_state, snapshot_path, sync).map_err(|err| {
+    write_overlay_sidecar(microvm_state, snapshot_path).map_err(|err| {
         SnapshotBackingFile(
             "overlay_sidecar",
             io::Error::new(io::ErrorKind::Other, format!("{err}")),
@@ -726,7 +728,6 @@ pub(crate) struct OverlaySidecar {
 fn write_overlay_sidecar(
     microvm_state: &MicrovmState,
     snapshot_path: &Path,
-    sync: bool,
 ) -> Result<(), io::Error> {
     use crate::devices::virtio::block::persist::BlockState;
 
@@ -753,7 +754,7 @@ fn write_overlay_sidecar(
     let path = overlay_sidecar_path(snapshot_path);
     let bytes = bitcode::serialize(&sidecar)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("encode sidecar: {e}")))?;
-    crate::uffd_internal::write_file(&path, &bytes, sync)
+    crate::uffd_internal::write_file_durable(&path, &bytes)
 }
 
 /// Load the overlay side-car (if it exists) and inject its `OverlayState`
@@ -1447,12 +1448,14 @@ mod tests {
             (res, SYNCS.get() - before)
         };
 
+        // Synced: vmstate, the memory file, and the presence and block-map side-cars
+        // (zeroed, then written; file and directory each). Unsynced: the block map alone.
         let (res, synced) = snapshot(params("synced", false));
         res.unwrap();
-        assert!(synced > 0);
+        assert_eq!(synced, 10);
         let (res, synced) = snapshot(params("unsynced", true));
         res.unwrap();
-        assert_eq!(synced, 0);
+        assert_eq!(synced, 4);
 
         // The paused guest's memory and presence side-car come out identical either way;
         // the vmstate carries clocks, so it only has to load.
