@@ -217,7 +217,7 @@ pub const SNAPSHOT_VERSION: Version = Version::new(9, 0, 0);
 struct SnapshotPhases {
     /// Session check, overlay flatten and `save_state`.
     prep: Duration,
-    /// vmstate open + serialize + write + flush, after zeroing its overlay side-car.
+    /// vmstate open + serialize + write + flush.
     vmstate: Duration,
     /// vmstate `sync_all`.
     vmstate_fsync: Duration,
@@ -651,12 +651,14 @@ fn snapshot_state_to_file(
     phases: &mut SnapshotPhases,
 ) -> Result<(), CreateSnapshotError> {
     use self::CreateSnapshotError::*;
-    let started = Instant::now();
+    let sidecar_zero = Instant::now();
 
     // Zero side-car before main: a torn save leaves a 0-byte sentinel rather
     // than NEW main + STALE OverlayState. `rename` isn't in the seccomp allowlist.
     crate::uffd_internal::write_file_durable(&overlay_sidecar_path(snapshot_path), &[])
         .map_err(|err| SnapshotBackingFile("overlay_sidecar_zero", err))?;
+    let started = Instant::now();
+    phases.sidecar += started - sidecar_zero;
 
     let mut snapshot_file = OpenOptions::new()
         .create(true)
