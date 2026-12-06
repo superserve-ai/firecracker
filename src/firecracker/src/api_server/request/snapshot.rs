@@ -298,6 +298,24 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_put_snapshot_create_skip_fsync() {
+        let create = |extra: &str| {
+            let body = format!(r#"{{"snapshot_path": "foo", "mem_file_path": "bar"{extra}}}"#);
+            parse_put_snapshot(&Body::new(body), Some("create")).map(|parsed| {
+                match vmm_action_from_request(parsed) {
+                    VmmAction::CreateSnapshot(cfg) => cfg.skip_fsync,
+                    _ => panic!("expected CreateSnapshot"),
+                }
+            })
+        };
+        assert!(!create("").unwrap());
+        assert!(!create(r#", "skip_fsync": false"#).unwrap());
+        assert!(create(r#", "skip_fsync": true"#).unwrap());
+        create(r#", "skip_fsync": "yes""#).unwrap_err();
+        create(r#", "skip_fsync": null"#).unwrap_err();
+    }
+
+    #[test]
     fn test_parse_put_snapshot() {
         use std::path::PathBuf;
 
@@ -317,6 +335,7 @@ mod tests {
             expected_session_id: None,
             expected_generation: None,
             record_resident: false,
+            skip_fsync: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -336,6 +355,7 @@ mod tests {
             expected_session_id: None,
             expected_generation: None,
             record_resident: false,
+            skip_fsync: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),

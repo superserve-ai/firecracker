@@ -52,6 +52,7 @@ use vmm_sys_util::eventfd::EventFd;
 /// extents, including across incremental snapshots.
 /// sparse-full-snapshot: `CreateSnapshot` accepts the `SparseFull` snapshot type.
 /// hole-huge-pages: `LoadSnapshot` accepts `mem_backend.hole_huge_pages`, likewise.
+/// snapshot-skip-fsync: `CreateSnapshot` accepts `skip_fsync`, likewise.
 pub(crate) const CAPABILITIES: &[&str] = &[
     "serial-console-cap",
     "clock-realtime-flag",
@@ -67,6 +68,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "hole-huge-pages",
     "balloon-free-page-snapshot",
     "sparse-full-snapshot",
+    "snapshot-skip-fsync",
 ];
 
 /// Structure associated with the API server implementation.
@@ -336,6 +338,7 @@ mod tests {
                 expected_session_id: None,
                 expected_generation: None,
                 record_resident: false,
+                skip_fsync: false,
             })),
             start_time_us,
         );
@@ -354,6 +357,7 @@ mod tests {
                 expected_session_id: None,
                 expected_generation: None,
                 record_resident: false,
+                skip_fsync: false,
             })),
             start_time_us,
         );

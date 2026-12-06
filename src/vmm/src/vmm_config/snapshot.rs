@@ -79,6 +79,11 @@ pub struct CreateSnapshotParams {
     /// for a later restore to prefetch.
     #[serde(default)]
     pub record_resident: bool,
+    /// Return without fsyncing the snapshot outputs (memory file, vmstate and their
+    /// side-cars): they are written and write errors still fail the snapshot, but they
+    /// survive only a process exit, not a host crash, until the caller syncs them.
+    #[serde(default)]
+    pub skip_fsync: bool,
 }
 
 /// Allows for changing the mapping between tap devices and host devices

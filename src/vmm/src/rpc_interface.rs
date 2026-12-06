@@ -1204,6 +1204,7 @@ mod tests {
                 expected_session_id: None,
                 expected_generation: None,
                 record_resident: false,
+                skip_fsync: false,
             },
         )));
         #[cfg(target_arch = "x86_64")]

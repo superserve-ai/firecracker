@@ -1259,9 +1259,18 @@ pub fn presence_sidecar_path(mem_path: &Path) -> PathBuf {
 /// side-car that reads back as "no side-car" and silently re-enables extent
 /// scanning of a torn merge.
 pub fn write_file_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_file(path, bytes, true)
+}
+
+/// [`write_file_durable`], minus both fsyncs when `sync` is false: a snapshot taken with
+/// `skip_fsync` leaves durability, directory entries included, to its caller.
+pub(crate) fn write_file(path: &Path, bytes: &[u8], sync: bool) -> std::io::Result<()> {
     let mut f = std::fs::File::create(path)?;
     f.write_all(bytes)?;
-    f.sync_all()?;
+    if !sync {
+        return Ok(());
+    }
+    sync_all(&f)?;
     sync_parent_dir(path)
 }
 
@@ -1271,7 +1280,20 @@ pub(crate) fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
-    std::fs::File::open(dir)?.sync_all()
+    sync_all(&std::fs::File::open(dir)?)
+}
+
+/// `File::sync_all` for snapshot outputs; tests count the calls to prove `skip_fsync` skips them.
+pub(crate) fn sync_all(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    SYNCS.with(|c| c.set(c.get() + 1));
+    f.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// This thread's [`sync_all`] calls.
+    pub(crate) static SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl PresenceBitmap {
@@ -1356,6 +1378,17 @@ pub fn write_presence_bitmap(
     npages: usize,
     bits: &[u64],
 ) -> std::io::Result<()> {
+    write_presence_bitmap_sync(mem_path, page_size, npages, bits, true)
+}
+
+/// [`write_presence_bitmap`], fsynced only when `sync` (see [`write_file`]).
+pub(crate) fn write_presence_bitmap_sync(
+    mem_path: &Path,
+    page_size: usize,
+    npages: usize,
+    bits: &[u64],
+    sync: bool,
+) -> std::io::Result<()> {
     if bits.len() != npages.div_ceil(64) {
         return Err(std::io::Error::other(format!(
             "presence bitmap has {} words, expected {} for {npages} pages",
@@ -1363,9 +1396,10 @@ pub fn write_presence_bitmap(
             npages.div_ceil(64)
         )));
     }
-    write_file_durable(
+    write_file(
         &presence_sidecar_path(mem_path),
         &PresenceBitmap::encode(bits, page_size, npages),
+        sync,
     )
 }
 
@@ -2162,6 +2196,21 @@ pub fn config_from_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_write_file_syncs_only_when_asked() {
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let path = dir.as_path().join("side");
+        for (sync, syncs) in [(true, 2), (false, 0)] {
+            let before = SYNCS.get();
+            write_file(&path, b"abc", sync).unwrap();
+            assert_eq!(SYNCS.get() - before, syncs);
+            assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+        }
+        // Skipping the sync never hides a failed write.
+        write_file(Path::new("/dev/full"), b"abc", false).unwrap_err();
+        write_file(&dir.as_path().join("missing/side"), b"abc", false).unwrap_err();
+    }
 
     #[test]
     fn presence_bitmap_set_and_query() {

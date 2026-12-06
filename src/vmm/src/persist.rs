@@ -229,6 +229,8 @@ struct SnapshotPhases {
     block_delta: Duration,
     mem: DumpStats,
     total: Duration,
+    /// The fsyncs were skipped on request; the `*_fsync` phases then time no sync.
+    skip_fsync: bool,
 }
 
 impl SnapshotPhases {
@@ -248,7 +250,7 @@ impl SnapshotPhases {
         format!(
             "snapshot_phases type={snapshot_type:?} total_us={} prep_us={} vmstate_us={} \
              vmstate_fsync_us={} sidecar_us={} resident_us={} dump_us={} mem_fsync_us={} \
-             block_delta_us={} bytes={} pages={} runs={}",
+             block_delta_us={} bytes={} pages={} runs={} skip_fsync={}",
             us(self.total),
             us(self.prep),
             us(self.vmstate),
@@ -261,6 +263,7 @@ impl SnapshotPhases {
             self.mem.bytes,
             self.mem.bytes / page_size as u64,
             self.mem.runs,
+            self.skip_fsync,
         )
     }
 }
@@ -272,7 +275,11 @@ pub fn create_snapshot(
     params: &CreateSnapshotParams,
 ) -> Result<(), CreateSnapshotError> {
     let started = Instant::now();
-    let mut phases = SnapshotPhases::default();
+    let mut phases = SnapshotPhases {
+        skip_fsync: params.skip_fsync,
+        ..Default::default()
+    };
+    let sync = !params.skip_fsync;
     if params.flatten && params.block_delta_dir.is_none() {
         return Err(CreateSnapshotError::FlattenRequiresDeltaDir);
     }
@@ -301,7 +308,7 @@ pub fn create_snapshot(
         .map_err(CreateSnapshotError::MicrovmState)?;
     phases.prep = started.elapsed();
 
-    snapshot_state_to_file(&microvm_state, &params.snapshot_path, &mut phases)?;
+    snapshot_state_to_file(&microvm_state, &params.snapshot_path, sync, &mut phases)?;
 
     // Ensure the in-process UFFD handler has drained any kernel-queued events before the
     // memory dump runs concurrently with it.
@@ -328,9 +335,10 @@ pub fn create_snapshot(
             .flatten()
             .map(|pm| pm.bits)
     });
-    crate::uffd_internal::write_file_durable(
+    crate::uffd_internal::write_file(
         &crate::uffd_internal::presence_sidecar_path(&params.mem_file_path),
         &[],
+        sync,
     )
     .map_err(|err| CreateSnapshotError::SnapshotBackingFile("presence_sidecar_zero", err))?;
     phases.sidecar += sidecar_started.elapsed();
@@ -393,6 +401,7 @@ pub fn create_snapshot(
         !untrusted_merge,
         has_balloon.then_some(&microvm_state.vm_state.memory),
         untrusted_merge,
+        sync,
         &mut phases.mem,
     );
     // A failed dump may already have consumed the dirty bits, so a later punch could erase
@@ -430,19 +439,21 @@ pub fn create_snapshot(
     )
     .map_err(|err| CreateSnapshotError::SnapshotBackingFile("presence_sidecar", err))?;
     match presence {
-        Some(bits) => crate::uffd_internal::write_presence_bitmap(
+        Some(bits) => crate::uffd_internal::write_presence_bitmap_sync(
             &params.mem_file_path,
             page_size,
             npages,
             &bits,
+            sync,
         )
         .map_err(|err| CreateSnapshotError::SnapshotBackingFile("presence_sidecar", err))?,
         // Replace the torn-save sentinel with the explicit "no presence derivable"
         // marker so a layered restore of this file names the real cause instead of
         // reporting a torn save.
-        None => crate::uffd_internal::write_file_durable(
+        None => crate::uffd_internal::write_file(
             &crate::uffd_internal::presence_sidecar_path(&params.mem_file_path),
             &[crate::uffd_internal::PRESENCE_UNDERIVABLE],
+            sync,
         )
         .map_err(|err| CreateSnapshotError::SnapshotBackingFile("presence_sidecar", err))?,
     }
@@ -648,6 +659,7 @@ pub(crate) fn file_ranges(mem: &GuestMemoryState, guest: &[(u64, u64)]) -> Vec<(
 fn snapshot_state_to_file(
     microvm_state: &MicrovmState,
     snapshot_path: &Path,
+    sync: bool,
     phases: &mut SnapshotPhases,
 ) -> Result<(), CreateSnapshotError> {
     use self::CreateSnapshotError::*;
@@ -655,7 +667,7 @@ fn snapshot_state_to_file(
 
     // Zero side-car before main: a torn save leaves a 0-byte sentinel rather
     // than NEW main + STALE OverlayState. `rename` isn't in the seccomp allowlist.
-    crate::uffd_internal::write_file_durable(&overlay_sidecar_path(snapshot_path), &[])
+    crate::uffd_internal::write_file(&overlay_sidecar_path(snapshot_path), &[], sync)
         .map_err(|err| SnapshotBackingFile("overlay_sidecar_zero", err))?;
     let started = Instant::now();
     phases.sidecar += started - sidecar_zero;
@@ -674,13 +686,14 @@ fn snapshot_state_to_file(
         .map_err(|err| SnapshotBackingFile("flush", err))?;
     let synced = Instant::now();
     phases.vmstate = synced - started;
-    snapshot_file
-        .sync_all()
-        .map_err(|err| SnapshotBackingFile("sync_all", err))?;
+    if sync {
+        crate::uffd_internal::sync_all(&snapshot_file)
+            .map_err(|err| SnapshotBackingFile("sync_all", err))?;
+    }
     let sidecar = Instant::now();
     phases.vmstate_fsync = sidecar - synced;
 
-    write_overlay_sidecar(microvm_state, snapshot_path).map_err(|err| {
+    write_overlay_sidecar(microvm_state, snapshot_path, sync).map_err(|err| {
         SnapshotBackingFile(
             "overlay_sidecar",
             io::Error::new(io::ErrorKind::Other, format!("{err}")),
@@ -713,6 +726,7 @@ pub(crate) struct OverlaySidecar {
 fn write_overlay_sidecar(
     microvm_state: &MicrovmState,
     snapshot_path: &Path,
+    sync: bool,
 ) -> Result<(), io::Error> {
     use crate::devices::virtio::block::persist::BlockState;
 
@@ -739,7 +753,7 @@ fn write_overlay_sidecar(
     let path = overlay_sidecar_path(snapshot_path);
     let bytes = bitcode::serialize(&sidecar)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("encode sidecar: {e}")))?;
-    crate::uffd_internal::write_file_durable(&path, &bytes)
+    crate::uffd_internal::write_file(&path, &bytes, sync)
 }
 
 /// Load the overlay side-car (if it exists) and inject its `OverlayState`
@@ -1394,13 +1408,75 @@ mod tests {
                 fsync: Duration::from_micros(8),
             },
             total: Duration::from_micros(40),
+            skip_fsync: true,
         };
         assert_eq!(
             phases.line(SnapshotType::Diff, 4096),
             "snapshot_phases type=Diff total_us=40 prep_us=1 vmstate_us=2 vmstate_fsync_us=3 \
              sidecar_us=4 resident_us=5 dump_us=7 mem_fsync_us=8 block_delta_us=6 bytes=12288 \
-             pages=3 runs=2"
+             pages=3 runs=2 skip_fsync=true"
         );
+    }
+
+    #[test]
+    fn test_skip_fsync_writes_same_bytes_without_syncing() {
+        use std::time::Duration;
+
+        use crate::rpc_interface::{RuntimeApiController, VmmAction};
+        use crate::uffd_internal::{SYNCS, presence_sidecar_path};
+
+        let (vmm, _evmgr) = crate::test_utils::create_vmm(None, false, true, false, false);
+        let mut controller = RuntimeApiController::new(vmm.clone());
+        std::thread::sleep(Duration::from_millis(200));
+        controller.handle_request(VmmAction::Pause).unwrap();
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let params = |name: &str, skip_fsync| CreateSnapshotParams {
+            snapshot_type: SnapshotType::Full,
+            snapshot_path: dir.as_path().join(format!("{name}.vmstate")),
+            mem_file_path: dir.as_path().join(format!("{name}.mem")),
+            block_delta_dir: None,
+            flatten: false,
+            expected_session_id: None,
+            expected_generation: None,
+            record_resident: false,
+            skip_fsync,
+        };
+        let mut snapshot = |p: CreateSnapshotParams| {
+            let before = SYNCS.get();
+            let res = controller.handle_request(VmmAction::CreateSnapshot(p));
+            (res, SYNCS.get() - before)
+        };
+
+        let (res, synced) = snapshot(params("synced", false));
+        res.unwrap();
+        assert!(synced > 0);
+        let (res, synced) = snapshot(params("unsynced", true));
+        res.unwrap();
+        assert_eq!(synced, 0);
+
+        // The paused guest's memory and presence side-car come out identical either way;
+        // the vmstate carries clocks, so it only has to load.
+        let read = |name: &str| std::fs::read(dir.as_path().join(name)).unwrap();
+        assert_eq!(read("synced.mem"), read("unsynced.mem"));
+        let presence =
+            |name: &str| std::fs::read(presence_sidecar_path(&dir.as_path().join(name))).unwrap();
+        assert_eq!(presence("synced.mem"), presence("unsynced.mem"));
+        assert_eq!(
+            read("synced.vmstate.overlay"),
+            read("unsynced.vmstate.overlay")
+        );
+        let _: MicrovmState = Snapshot::load(&mut read("unsynced.vmstate").as_slice())
+            .unwrap()
+            .data;
+
+        // Unsynced saves still fail on a write error.
+        let mut bad = params("unsynced", true);
+        bad.mem_file_path = dir.as_path().join("missing/x.mem");
+        snapshot(bad).0.unwrap_err();
+        let mut bad = params("unsynced", true);
+        bad.snapshot_path = dir.as_path().join("missing/x.vmstate");
+        snapshot(bad).0.unwrap_err();
+        vmm.lock().unwrap().stop(crate::FcExitCode::Ok);
     }
 
     #[test]
