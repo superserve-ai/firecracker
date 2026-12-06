@@ -21,6 +21,8 @@ use kvm_bindings::{
 use kvm_ioctls::VmFd;
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
+use vm_memory::bitmap::BitmapSlice;
+use vm_memory::{VolatileMemoryError, VolatileSlice, WriteVolatile};
 use vmm_sys_util::errno;
 use vmm_sys_util::eventfd::EventFd;
 
@@ -29,7 +31,7 @@ use crate::arch::{GSI_MSI_END, host_page_size};
 use crate::logger::info;
 use crate::pci::{DeviceRelocation, DeviceRelocationError, PciDevice};
 use crate::persist::{CreateSnapshotError, file_ranges};
-use crate::utils::u64_to_usize;
+use crate::utils::{u64_to_usize, usize_to_u64};
 use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorConfig, MsixVectorGroup};
@@ -59,6 +61,52 @@ pub(crate) struct DiffDump {
     /// True when the diff was merged into a pre-existing same-size file,
     /// whose earlier pages remain in the file but are not in `dumped_pages`.
     pub merged: bool,
+}
+
+/// What one memory dump wrote and how long it took, for the snapshot phase log.
+#[derive(Debug, Default)]
+pub(crate) struct DumpStats {
+    /// Bytes written to the memory file.
+    pub bytes: u64,
+    /// Contiguous runs written (one write call per run).
+    pub runs: u64,
+    /// Open through the write loop, including dirty-bitmap reads and hole punching.
+    pub dump: std::time::Duration,
+    /// `flush` + `sync_all` of the memory file.
+    pub fsync: std::time::Duration,
+}
+
+/// Forwards every call to the file unchanged while counting what the dump writes.
+pub(crate) struct CountingWriter<'a, W> {
+    pub inner: &'a mut W,
+    pub stats: &'a mut DumpStats,
+}
+
+impl<W: WriteVolatile> WriteVolatile for CountingWriter<'_, W> {
+    fn write_volatile<B: BitmapSlice>(
+        &mut self,
+        buf: &VolatileSlice<B>,
+    ) -> Result<usize, VolatileMemoryError> {
+        let n = self.inner.write_volatile(buf)?;
+        self.stats.bytes += usize_to_u64(n);
+        Ok(n)
+    }
+
+    fn write_all_volatile<B: BitmapSlice>(
+        &mut self,
+        buf: &VolatileSlice<B>,
+    ) -> Result<(), VolatileMemoryError> {
+        self.inner.write_all_volatile(buf)?;
+        self.stats.bytes += usize_to_u64(buf.len());
+        self.stats.runs += 1;
+        Ok(())
+    }
+}
+
+impl<W: std::io::Seek> std::io::Seek for CountingWriter<'_, W> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
 }
 
 /// Architecture independent parts of a VM.
@@ -520,6 +568,7 @@ impl Vm {
     /// read as zero holes of the snapshot they were restored from.
     /// When `untrusted_merge` is set, an existing same-size balloon image has no reliable
     /// presence map. Write a full image so an old zero hole cannot inherit base data.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn snapshot_memory_to_file(
         &self,
         mem_file_path: &Path,
@@ -528,8 +577,10 @@ impl Vm {
         zero_skip: bool,
         balloon_layout: Option<&GuestMemoryState>,
         untrusted_merge: bool,
+        stats: &mut DumpStats,
     ) -> Result<Option<DiffDump>, CreateSnapshotError> {
         use self::CreateSnapshotError::*;
+        let started = std::time::Instant::now();
 
         // SparseFull must inspect the opened file: a path lookup cannot prove that
         // the bytes we are about to seek over are zero.
@@ -592,7 +643,10 @@ impl Vm {
                 }
                 let dirty_bitmap = self.get_dirty_bitmap()?;
                 let mut dumped_pages = self.guest_memory().dump_dirty(
-                    &mut file,
+                    &mut CountingWriter {
+                        inner: &mut file,
+                        stats: &mut *stats,
+                    },
                     &dirty_bitmap,
                     zero_skip,
                     &discarded,
@@ -617,10 +671,14 @@ impl Vm {
                 }
                 // A new or truncated image reads zero throughout. On a same-size
                 // target, skipped pages could expose bytes from its previous contents.
+                let mut out = CountingWriter {
+                    inner: &mut file,
+                    stats: &mut *stats,
+                };
                 if snapshot_type == SnapshotType::SparseFull && !merged {
-                    self.guest_memory().dump_sparse(&mut file)?;
+                    self.guest_memory().dump_sparse(&mut out)?;
                 } else {
-                    self.guest_memory().dump(&mut file, &discarded)?;
+                    self.guest_memory().dump(&mut out, &discarded)?;
                 }
                 self.reset_dirty_bitmap();
                 self.guest_memory().reset_dirty();
@@ -632,10 +690,13 @@ impl Vm {
         if tests::FAIL_AFTER_DUMP.replace(false) {
             return Err(MemoryBackingFile("flush", std::io::Error::other("injected")));
         }
+        let synced = std::time::Instant::now();
+        stats.dump = synced - started;
         file.flush()
             .map_err(|err| MemoryBackingFile("flush", err))?;
         file.sync_all()
             .map_err(|err| MemoryBackingFile("sync_all", err))?;
+        stats.fsync = synced.elapsed();
         Ok(diff_dump)
     }
 
@@ -1202,6 +1263,7 @@ pub(crate) mod tests {
                     false,
                     Some(&mem.describe()),
                     false,
+                    &mut DumpStats::default(),
                 )
                 .unwrap();
             if let Some(dump) = dump {
@@ -1261,6 +1323,7 @@ pub(crate) mod tests {
                 false,
                 Some(&mem.describe()),
                 true,
+                &mut DumpStats::default(),
             )
             .unwrap();
         assert!(diff.is_none()); // derive_presence marks the entire image authoritative.
@@ -1274,6 +1337,75 @@ pub(crate) mod tests {
         /// Fails this thread's next memory save after its dump, as a failed flush would.
         pub(super) static FAIL_AFTER_DUMP: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn test_counting_writer_forwards_and_counts() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        let tmp = TempFile::new().unwrap();
+        let mut file = tmp.into_file();
+        let mut stats = DumpStats::default();
+        let mut a = vec![1u8; 100];
+        let mut b = vec![2u8; 50];
+        let mut out = CountingWriter {
+            inner: &mut file,
+            stats: &mut stats,
+        };
+        out.write_all_volatile(&VolatileSlice::from(a.as_mut_slice()))
+            .unwrap();
+        out.seek(SeekFrom::Current(10)).unwrap();
+        out.write_all_volatile(&VolatileSlice::from(b.as_mut_slice()))
+            .unwrap();
+        assert_eq!((stats.bytes, stats.runs), (150, 2));
+
+        let mut back = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut back).unwrap();
+        assert_eq!(back.len(), 160);
+        assert!(back[..100].iter().all(|&x| x == 1));
+        assert!(back[100..110].iter().all(|&x| x == 0));
+        assert!(back[110..].iter().all(|&x| x == 2));
+    }
+
+    #[test]
+    fn test_snapshot_memory_to_file_reports_dump_stats() {
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vmm_config::machine_config::HugePageConfig;
+        use crate::vstate::memory::{Bytes, anonymous};
+
+        let ps = host_page_size();
+        let (_kvm, mut vm) = setup_vm();
+        let regions = anonymous(
+            [(GuestAddress(0), mib_to_bytes(1))].into_iter(),
+            true,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        vm.register_dram_memory_regions(regions).unwrap();
+        let mem = vm.guest_memory();
+        for i in [0u64, 1, 3] {
+            mem.write(&vec![1u8; ps], GuestAddress(i * ps as u64))
+                .unwrap();
+        }
+        let tmp = TempFile::new().unwrap();
+        std::fs::remove_file(tmp.as_path()).unwrap();
+        let mut stats = DumpStats::default();
+        vm.snapshot_memory_to_file(
+            tmp.as_path(),
+            SnapshotType::Diff,
+            &[],
+            false,
+            None,
+            false,
+            &mut stats,
+        )
+        .unwrap();
+        // Pages 0-1 and page 3: two runs, three pages.
+        assert_eq!((stats.bytes, stats.runs), (3 * ps as u64, 2));
     }
 
     #[test]
@@ -1308,6 +1440,7 @@ pub(crate) mod tests {
                 false,
                 Some(&mem.describe()),
                 false,
+                &mut DumpStats::default(),
             )
         };
 
