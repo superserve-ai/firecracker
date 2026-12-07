@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Boot the built guest kernel under the built Firecracker and run the
-# snapshot free-page scan twice, so a kernel that compiles but breaks at boot
-# or in our patch never reaches a release. Needs /dev/kvm and sudo.
+# snapshot free-page scan twice and the template-build scan once, so a kernel
+# that compiles but breaks at boot or in our patch never reaches a release.
+# Needs /dev/kvm and sudo.
 #
 # Usage: boot-smoke.sh <firecracker> <vmlinux>
 
@@ -22,13 +23,13 @@ cat >"$work/root/init" <<'EOF'
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 scans=0
-for round in 1 2; do
+for request in 1 1 2; do
   for try in 1 2 3 4 5; do
-    if echo 1 > /sys/kernel/mm/report_free_pages; then scans=$((scans + 1)); break; fi
+    if echo "$request" > /sys/kernel/mm/report_free_pages; then scans=$((scans + 1)); break; fi
     /bin/busybox sleep 1
   done
 done
-if [ "$scans" = 2 ]; then echo GUEST_SMOKE_OK; else echo GUEST_SMOKE_FAIL; fi
+if [ "$scans" = 3 ]; then echo GUEST_SMOKE_OK; else echo GUEST_SMOKE_FAIL; fi
 /bin/busybox reboot -f
 EOF
 chmod +x "$work/root/init"
