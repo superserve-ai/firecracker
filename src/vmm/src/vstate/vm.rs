@@ -568,6 +568,7 @@ impl Vm {
     /// read as zero holes of the snapshot they were restored from.
     /// When `untrusted_merge` is set, an existing same-size balloon image has no reliable
     /// presence map. Write a full image so an old zero hole cannot inherit base data.
+    /// `sync` false leaves the file unsynced for the caller to make durable.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn snapshot_memory_to_file(
         &self,
@@ -577,6 +578,7 @@ impl Vm {
         zero_skip: bool,
         balloon_layout: Option<&GuestMemoryState>,
         untrusted_merge: bool,
+        sync: bool,
         stats: &mut DumpStats,
     ) -> Result<Option<DiffDump>, CreateSnapshotError> {
         use self::CreateSnapshotError::*;
@@ -694,8 +696,10 @@ impl Vm {
         stats.dump = synced - started;
         file.flush()
             .map_err(|err| MemoryBackingFile("flush", err))?;
-        file.sync_all()
-            .map_err(|err| MemoryBackingFile("sync_all", err))?;
+        if sync {
+            crate::uffd_internal::sync_all(&file)
+                .map_err(|err| MemoryBackingFile("sync_all", err))?;
+        }
         stats.fsync = synced.elapsed();
         Ok(diff_dump)
     }
@@ -1263,6 +1267,7 @@ pub(crate) mod tests {
                     false,
                     Some(&mem.describe()),
                     false,
+                    true,
                     &mut DumpStats::default(),
                 )
                 .unwrap();
@@ -1322,6 +1327,7 @@ pub(crate) mod tests {
                 &[],
                 false,
                 Some(&mem.describe()),
+                true,
                 true,
                 &mut DumpStats::default(),
             )
@@ -1401,6 +1407,7 @@ pub(crate) mod tests {
             false,
             None,
             false,
+            true,
             &mut stats,
         )
         .unwrap();
@@ -1440,6 +1447,7 @@ pub(crate) mod tests {
                 false,
                 Some(&mem.describe()),
                 false,
+                true,
                 &mut DumpStats::default(),
             )
         };

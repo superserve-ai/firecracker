@@ -1744,6 +1744,16 @@ definitions:
           memory file pages guest memory holds, for a later restore to prefetch with
           mem_backend.prefetch_resident. Best effort, and not synced. Support is
           advertised by the resident-prefetch capability in `firecracker --version`.
+      skip_fsync:
+        type: boolean
+        default: false
+        description: When true, return without fsyncing the memory file, its
+          presence side-car (mem_file_path.presence) or the vmstate file. Everything is
+          written and write errors still fail the request, but these outputs survive
+          only a process exit, not a host crash, until the caller syncs them (and their
+          directory). Disk state stays durable as before - drives are flushed, and the
+          block map side-car and block delta files are synced. Support is advertised by
+          the snapshot-skip-fsync capability in `firecracker --version`.
 
   NetworkOverride:
     type: object
