@@ -250,7 +250,7 @@ impl SnapshotPhases {
         format!(
             "snapshot_phases type={snapshot_type:?} total_us={} prep_us={} vmstate_us={} \
              vmstate_fsync_us={} sidecar_us={} resident_us={} dump_us={} mem_fsync_us={} \
-             block_delta_us={} bytes={} pages={} runs={} skip_fsync={}",
+             close_us={} block_delta_us={} bytes={} pages={} runs={} skip_fsync={}",
             us(self.total),
             us(self.prep),
             us(self.vmstate),
@@ -259,6 +259,7 @@ impl SnapshotPhases {
             us(self.resident),
             us(self.mem.dump),
             us(self.mem.fsync),
+            us(self.mem.close),
             us(self.block_delta),
             self.mem.bytes,
             self.mem.bytes / page_size as u64,
@@ -1407,6 +1408,7 @@ mod tests {
                 runs: 2,
                 dump: Duration::from_micros(7),
                 fsync: Duration::from_micros(8),
+                close: Duration::from_micros(9),
             },
             total: Duration::from_micros(40),
             skip_fsync: true,
@@ -1414,8 +1416,8 @@ mod tests {
         assert_eq!(
             phases.line(SnapshotType::Diff, 4096),
             "snapshot_phases type=Diff total_us=40 prep_us=1 vmstate_us=2 vmstate_fsync_us=3 \
-             sidecar_us=4 resident_us=5 dump_us=7 mem_fsync_us=8 block_delta_us=6 bytes=12288 \
-             pages=3 runs=2 skip_fsync=true"
+             sidecar_us=4 resident_us=5 dump_us=7 mem_fsync_us=8 close_us=9 block_delta_us=6 \
+             bytes=12288 pages=3 runs=2 skip_fsync=true"
         );
     }
 

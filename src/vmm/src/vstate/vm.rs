@@ -74,6 +74,8 @@ pub(crate) struct DumpStats {
     pub dump: std::time::Duration,
     /// `flush` + `sync_all` of the memory file.
     pub fsync: std::time::Duration,
+    /// Closing the memory file, which can flush writeback on some filesystems.
+    pub close: std::time::Duration,
 }
 
 /// Forwards every call to the file unchanged while counting what the dump writes.
@@ -623,9 +625,12 @@ impl Vm {
             }
         }
 
-        // Set the length of the file to the full size of the memory area.
-        file.set_len(expected_size)
-            .map_err(|e| MemoryBackingFile("set_length", e))?;
+        // A merged file already has this size. Truncating it anyway is not free: XFS marks a
+        // same-size truncate and flushes the file's whole writeback on close.
+        if !merged {
+            file.set_len(expected_size)
+                .map_err(|e| MemoryBackingFile("set_length", e))?;
+        }
 
         let snapshot_type = if merged && untrusted_merge && balloon_layout.is_some() {
             SnapshotType::Full
@@ -701,6 +706,9 @@ impl Vm {
                 .map_err(|err| MemoryBackingFile("sync_all", err))?;
         }
         stats.fsync = synced.elapsed();
+        let closing = std::time::Instant::now();
+        drop(file);
+        stats.close = closing.elapsed();
         Ok(diff_dump)
     }
 
@@ -1413,6 +1421,53 @@ pub(crate) mod tests {
         .unwrap();
         // Pages 0-1 and page 3: two runs, three pages.
         assert_eq!((stats.bytes, stats.runs), (3 * ps as u64, 2));
+    }
+
+    #[test]
+    fn test_merged_diff_does_not_truncate_memory_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::vmm_config::machine_config::HugePageConfig;
+        use crate::vstate::memory::anonymous;
+
+        let size = mib_to_bytes(1);
+        let (_kvm, mut vm) = setup_vm();
+        let regions = anonymous(
+            [(GuestAddress(0), size)].into_iter(),
+            true,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        vm.register_dram_memory_regions(regions).unwrap();
+        let tmp = TempFile::new().unwrap();
+        tmp.as_file().set_len(size as u64).unwrap();
+        let ctime = |f: &std::fs::File| {
+            let m = f.metadata().unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        let before = ctime(tmp.as_file());
+        // Outlast the coarse inode clock, so a truncate would show as a new ctime.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        // Nothing is dirty, so only a truncate could touch the inode.
+        let dump = vm
+            .snapshot_memory_to_file(
+                tmp.as_path(),
+                SnapshotType::Diff,
+                &[],
+                false,
+                None,
+                false,
+                true,
+                &mut DumpStats::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(dump.merged);
+        assert_eq!(ctime(tmp.as_file()), before);
+        assert_eq!(tmp.as_file().metadata().unwrap().len(), size as u64);
     }
 
     #[test]
