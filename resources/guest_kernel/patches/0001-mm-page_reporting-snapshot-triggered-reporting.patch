@@ -181,7 +181,7 @@ SPDX-License-Identifier: GPL-2.0-only
  		if (err)
  			break;
  	}
-@@ -316,7 +348,70 @@
+@@ -316,7 +348,66 @@
  
  static DEFINE_MUTEX(page_reporting_mutex);
  DEFINE_STATIC_KEY_FALSE(page_reporting_enabled);
@@ -221,13 +221,9 @@ SPDX-License-Identifier: GPL-2.0-only
 +	if (!stop)
 +		stop++;
 +	for_each_populated_zone(zone) {
-+		if (time_after_eq(jiffies, stop)) {
-+			err = -EAGAIN;
-+			break;
-+		}
 +		err = page_reporting_process_zone(prdev, sgl, zone, min_order, stop);
-+		/* A cycle can expire with no leftover batch to submit. */
-+		if (build && !err && time_after_eq(jiffies, stop))
++		/* A cycle that reaches the deadline stops early without an error. */
++		if (!err && time_after_eq(jiffies, stop))
 +			err = -EAGAIN;
 +		if (err)
 +			break;
@@ -252,7 +248,7 @@ SPDX-License-Identifier: GPL-2.0-only
  void page_report_offline(unsigned long start_pfn, unsigned int nr_pages)
  {
  	struct page_reporting_dev_info *prdev;
-@@ -353,13 +448,14 @@
+@@ -353,13 +444,14 @@
  	INIT_DELAYED_WORK(&prdev->work, &page_reporting_process);
  
  	/* Begin initial flush of zones */
