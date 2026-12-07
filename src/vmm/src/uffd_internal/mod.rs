@@ -3863,6 +3863,22 @@ mod tests {
         u64::from_ne_bytes(entry) >> 57 & 1 == 1
     }
 
+    /// Whether this host must grant write-protected copies: x86_64 on Linux 6.7 or later,
+    /// where async WP exists for anonymous memory. A fallback there is a bug, not a skip.
+    fn wp_required() -> bool {
+        // SAFETY: `uname` fills the zeroed struct it is given.
+        let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        if !cfg!(target_arch = "x86_64") || unsafe { libc::uname(&mut u) } != 0 {
+            return false;
+        }
+        // SAFETY: `release` is NUL-terminated by uname.
+        let release = unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) };
+        let mut v = release.to_str().unwrap_or("").split(['.', '-']);
+        let mut next = || v.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        (next(), next()) >= (6, 7)
+    }
+
     #[test]
     fn uffdio_copy_request_matches_the_linux_uapi() {
         assert_eq!(ioctl::UFFDIO_COPY(), 0xC028_AA03);
@@ -3880,6 +3896,7 @@ mod tests {
             }
         };
         if !wp {
+            assert!(!wp_required(), "this kernel offers async WP, yet copies fell back");
             eprintln!("skipping: no async userfaultfd write protection on this kernel");
             return;
         }
@@ -3978,7 +3995,10 @@ mod tests {
         assert_eq!(plain, 0b1110);
         match guest_dirty_log(Some(WP_FEATURES)) {
             Some((wp, true)) => assert_eq!(wp, 0b1000, "only the written page"),
-            _ => eprintln!("skipping WP: no async userfaultfd write protection here"),
+            _ => {
+                assert!(!wp_required(), "this kernel offers async WP, yet copies fell back");
+                eprintln!("skipping WP: no async userfaultfd write protection here");
+            }
         }
     }
 }
