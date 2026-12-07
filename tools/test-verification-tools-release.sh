@@ -188,13 +188,25 @@ if MODE == "release":
     EDITOR_SHA = "efabb04d349a874d736ba06fd290ea29308f7be0496e0c6843cb300bd88dc676"
     HELPER_SHA = "18c8fd9a5d5999b4013d8a9521435dbbd613389c85d19dd0790c48e764e0005f"
 
-def run(argv, ok=True):
+def run(argv, ok=True, raw_path=None):
     result = subprocess.run([str(x) for x in argv], capture_output=True, timeout=30,
                             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+    if raw_path is not None:
+        raw_path.write_bytes(result.stdout)
+        assert not result.stderr, "unexpected Firecracker stderr"
     assert len(result.stdout) <= 16 * 1024 * 1024
     assert len(result.stderr) <= 1024 * 1024
     assert (result.returncode == 0) == ok, (argv[1:3], result.returncode)
     return result.stdout
+
+def snapshot_description_version(raw, expected):
+    success = (rb"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9} "
+               rb"\[anonymous-instance:main\] Firecracker exiting successfully\. exit_code=0\n")
+    match = re.fullmatch(rb"(v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\n)(?:" + success + rb")?", raw)
+    assert match is not None, "unexpected Firecracker snapshot description"
+    version = match.group(1)
+    assert version == expected, "Firecracker/editor snapshot version mismatch"
+    return version
 
 def pin(path, expected):
     assert path.is_file() and not path.is_symlink()
@@ -210,17 +222,17 @@ def main():
     if MODE == "release":
         firecracker = editor.parent / "firecracker"
         pin(firecracker, "881721c70a5a65f92f759e91c1133811cd75f2266e8d4ef82bc5ae949e7b45b0")
-        version = run([firecracker, "--version"])
+        version = run([firecracker, "--version"], raw_path=output / "firecracker-version.txt")
         assert version.startswith(b"Firecracker v")
-        (output / "firecracker-version.txt").write_bytes(version)
     results = []
     for count in (2, 4, 8, 16, 32):
         snapshot = output / f"vcpu-{count}.snapshot"
         snapshot_version = run([editor, "info-vmstate", "version", "--vmstate-path", snapshot])
         assert snapshot_version == b"v9.0.0\n"
         if MODE == "release":
-            firecracker_snapshot_version = run([firecracker, "--describe-snapshot", snapshot])
-            assert firecracker_snapshot_version == snapshot_version
+            firecracker_snapshot_description = run([firecracker, "--describe-snapshot", snapshot],
+                raw_path=output / f"vcpu-{count}.firecracker-description.raw.txt")
+            firecracker_snapshot_version = snapshot_description_version(firecracker_snapshot_description, snapshot_version)
             (output / f"vcpu-{count}.firecracker-version.txt").write_bytes(firecracker_snapshot_version)
         raw = run([editor, "info-vmstate", "vcpu-states", "--vmstate-path", snapshot])
         text = raw.decode("ascii")
@@ -245,6 +257,7 @@ def main():
                         "decoded_sha256": hashlib.sha256(raw).hexdigest()})
         if MODE == "release":
             results[-1]["firecracker_snapshot_version_sha256"] = hashlib.sha256(firecracker_snapshot_version).hexdigest()
+            results[-1]["firecracker_snapshot_description_sha256"] = hashlib.sha256(firecracker_snapshot_description).hexdigest()
     for name in ("future-major", "future-minor", "wrong-architecture", "bad-crc", "truncated"):
         for operation in ("version", "vcpu-states"):
             run([editor, "info-vmstate", operation, "--vmstate-path", output / f"{name}.snapshot"], ok=False)
@@ -309,7 +322,7 @@ CANDIDATE_PYTHON
 import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 for path, digest in [('source/src/vmm/examples/distribution-profile-fixtures.rs', '72d0754a2ff0dfc16da1d31911013f7eb6f883cca983b31913e59aba6a1e6112'),
-                     ('verify.py', '67ea4c2f66c46e3578b4a02ead310c9b423a456cd3ed496af0136624cb1d9ecd')]:
+                     ('verify.py', '9d41c0fbc7f0c1abe1f8d48c90d47b69180bd6035bddf2e8df6b0ba15927e4a3')]:
     assert hashlib.sha256((root / path).read_bytes()).hexdigest() == digest
 FIXTURE_PINS
   (
