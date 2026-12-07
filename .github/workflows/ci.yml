@@ -138,6 +138,65 @@ jobs:
           retention-days: 30
 
 
+  # The guest kernel the sandbox hosts boot, published beside the binary so a
+  # deployment installs bytes built once. Pinned image: the toolchain is part
+  # of what makes a rebuild reproduce the same digest.
+  kernel:
+    name: Guest kernel
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+    steps:
+      # A tarball checkout is enough here, and installing git first would pull
+      # packages from the live archive rather than build.sh's pinned snapshot.
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: resources/guest_kernel/build.sh kernel-out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vmlinux-${{ github.sha }}
+          path: |
+            kernel-out/vmlinux
+            kernel-out/vmlinux.config
+            kernel-out/vmlinux.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  # Compiling proves little about a kernel: boot it under this commit's
+  # Firecracker and exercise our patch before a release can ship it.
+  kernel-boot:
+    name: Guest kernel boot
+    needs: [build, kernel]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Grant access to /dev/kvm
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install busybox
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends busybox-static cpio
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: firecracker-${{ github.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vmlinux-${{ github.sha }}
+
+      - name: Boot
+        run: |
+          tar -xzf firecracker.tar.gz
+          resources/guest_kernel/boot-smoke.sh ./firecracker ./vmlinux
+
   test:
     name: Unit tests
     # Pinned: the tests drive /dev/kvm on the runner's own kernel, and the
@@ -257,7 +316,7 @@ jobs:
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, test]
+    needs: [build, kernel, kernel-boot, test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -271,6 +330,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: firecracker-${{ github.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vmlinux-${{ github.sha }}
 
       # Checked as late as possible, after the artifact is in hand, so the
       # window between verifying and publishing is as small as it can be.
@@ -298,10 +361,11 @@ jobs:
             --verify-tag \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            --notes "sha256 of the binary inside firecracker.tar.gz:
+            --notes "sha256 of the binary inside firecracker.tar.gz, and of the guest kernel:
 
-          $(cat firecracker.sha256)" \
+          $(cat firecracker.sha256 vmlinux.sha256)" \
             firecracker.tar.gz firecracker.sha256 \
+            vmlinux vmlinux.sha256 vmlinux.config \
             verification-tools-linux-amd64.tar.gz verification-tools.json verification-tools.sha256
 
       # Re-check the ref itself after publishing, closing the window between
