@@ -104,6 +104,31 @@ jobs:
           retention-days: 30
 
 
+  # The guest kernel the sandbox hosts boot, published beside the binary so a
+  # deployment installs bytes built once. Pinned image: the toolchain is part
+  # of what makes a rebuild reproduce the same digest.
+  kernel:
+    name: Guest kernel
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+    steps:
+      # A tarball checkout is enough here, and installing git first would pull
+      # packages from the live archive rather than build.sh's pinned snapshot.
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: resources/guest_kernel/build.sh kernel-out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vmlinux-${{ github.sha }}
+          path: |
+            kernel-out/vmlinux
+            kernel-out/vmlinux.config
+            kernel-out/vmlinux.sha256
+          if-no-files-found: error
+          retention-days: 30
+
   test:
     name: Unit tests
     # Pinned: the tests drive /dev/kvm on the runner's own kernel, and the
@@ -167,7 +192,7 @@ jobs:
   release:
     name: Publish release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build, test]
+    needs: [build, kernel, test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -181,6 +206,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: firecracker-${{ github.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: vmlinux-${{ github.sha }}
 
       # Checked as late as possible, after the artifact is in hand, so the
       # window between verifying and publishing is as small as it can be.
@@ -208,10 +237,11 @@ jobs:
             --verify-tag \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            --notes "sha256 of the binary inside firecracker.tar.gz:
+            --notes "sha256 of the binary inside firecracker.tar.gz, and of the guest kernel:
 
-          $(cat firecracker.sha256)" \
-            firecracker.tar.gz firecracker.sha256
+          $(cat firecracker.sha256 vmlinux.sha256)" \
+            firecracker.tar.gz firecracker.sha256 \
+            vmlinux vmlinux.sha256 vmlinux.config
 
       # Re-check the ref itself after publishing, closing the window between
       # the pre-flight check and the release being created. It has to be the

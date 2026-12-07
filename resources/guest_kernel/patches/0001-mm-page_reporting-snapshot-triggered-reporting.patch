@@ -1,0 +1,242 @@
+Subject: [PATCH] mm/page_reporting: support snapshot-triggered reporting
+
+Let a guest report unused memory just before a snapshot, even when those
+pages have stayed free since the last snapshot. Use the existing reporting
+queue and allocator isolation until the device acknowledges each batch.
+Snapshot-only mode leaves the allocator's background notification disabled.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/mm/page_reporting.c
++++ b/mm/page_reporting.c
+@@ -15,6 +15,11 @@
+ module_param(page_reporting_order, uint, 0644);
+ MODULE_PARM_DESC(page_reporting_order, "Set page reporting order");
+ 
++/* Only explicit snapshot requests use the reporting queue in this mode. */
++static bool snapshot_only;
++module_param(snapshot_only, bool, 0444);
++MODULE_PARM_DESC(snapshot_only, "Only report free pages on a snapshot request");
++
+ #define PAGE_REPORTING_DELAY	(2 * HZ)
+ static struct page_reporting_dev_info __rcu *pr_dev_info __read_mostly;
+ 
+@@ -105,6 +110,16 @@
+ 	sg_init_table(sgl, nents);
+ }
+ 
++/* Expired batches are returned by the caller without submitting to the device. */
++static int page_reporting_submit(struct page_reporting_dev_info *prdev,
++				 struct scatterlist *sgl, unsigned int nents,
++				 unsigned long stop)
++{
++	if (stop && time_after_eq(jiffies, stop))
++		return -EAGAIN;
++	return prdev->report(prdev, sgl, nents);
++}
++
+ /*
+  * The page reporting cycle consists of 4 stages, fill, report, drain, and
+  * idle. We will cycle through the first 3 stages until we cannot obtain a
+@@ -113,12 +128,13 @@
+ static int
+ page_reporting_cycle(struct page_reporting_dev_info *prdev, struct zone *zone,
+ 		     unsigned int order, unsigned int mt,
+-		     struct scatterlist *sgl, unsigned int *offset)
++		     struct scatterlist *sgl, unsigned int *offset,
++		     unsigned long stop)
+ {
+ 	struct free_area *area = &zone->free_area[order];
+ 	struct list_head *list = &area->free_list[mt];
+ 	unsigned int page_len = PAGE_SIZE << order;
+-	struct page *page, *next;
++	struct page *page, *next, *last = NULL;
+ 	long budget;
+ 	int err = 0;
+ 
+@@ -145,12 +161,23 @@
+ 	 * The division here should be cheap since PAGE_REPORTING_CAPACITY
+ 	 * should always be a power of 2.
+ 	 */
+-	budget = DIV_ROUND_UP(area->nr_free, PAGE_REPORTING_CAPACITY * 16);
++	if (stop) {
++		/*
++		 * A one-shot sweep includes previously reported pages. Drained
++		 * pages return to the tail, so stop after the original tail.
++		 * An allocation can remove that tail while we wait for the
++		 * device; the original list budget and deadline still bound us.
++		 */
++		last = list_empty(list) ? NULL : list_last_entry(list, struct page, lru);
++		budget = DIV_ROUND_UP(area->nr_free, PAGE_REPORTING_CAPACITY);
++	} else {
++		budget = DIV_ROUND_UP(area->nr_free, PAGE_REPORTING_CAPACITY * 16);
++	}
+ 
+ 	/* loop through free list adding unreported pages to sg list */
+ 	list_for_each_entry_safe(page, next, list, lru) {
+ 		/* We are going to skip over the reported pages. */
+-		if (PageReported(page))
++		if (!stop && PageReported(page))
+ 			continue;
+ 
+ 		/*
+@@ -158,8 +185,9 @@
+ 		 * state to indicate that we are requesting additional
+ 		 * processing and exit this list.
+ 		 */
+-		if (budget < 0) {
+-			atomic_set(&prdev->state, PAGE_REPORTING_REQUESTED);
++		if (budget < 0 || (stop && time_after_eq(jiffies, stop))) {
++			if (!stop)
++				atomic_set(&prdev->state, PAGE_REPORTING_REQUESTED);
+ 			next = page;
+ 			break;
+ 		}
+@@ -174,6 +202,8 @@
+ 			/* Add page to scatter list */
+ 			--(*offset);
+ 			sg_set_page(&sgl[*offset], page, page_len, 0);
++			if (page == last)
++				break;
+ 
+ 			continue;
+ 		}
+@@ -190,7 +220,7 @@
+ 		spin_unlock_irq(&zone->lock);
+ 
+ 		/* begin processing pages in local list */
+-		err = prdev->report(prdev, sgl, PAGE_REPORTING_CAPACITY);
++		err = page_reporting_submit(prdev, sgl, PAGE_REPORTING_CAPACITY, stop);
+ 
+ 		/* reset offset since the full list was reported */
+ 		*offset = PAGE_REPORTING_CAPACITY;
+@@ -202,7 +232,7 @@
+ 		spin_lock_irq(&zone->lock);
+ 
+ 		/* flush reported pages from the sg list */
+-		page_reporting_drain(prdev, sgl, PAGE_REPORTING_CAPACITY, !err);
++		page_reporting_drain(prdev, sgl, PAGE_REPORTING_CAPACITY, !err && !stop);
+ 
+ 		/*
+ 		 * Reset next to first entry, the old next isn't valid
+@@ -226,7 +256,8 @@
+ 
+ static int
+ page_reporting_process_zone(struct page_reporting_dev_info *prdev,
+-			    struct scatterlist *sgl, struct zone *zone)
++			    struct scatterlist *sgl, struct zone *zone,
++			    unsigned long stop)
+ {
+ 	unsigned int order, mt, leftover, offset = PAGE_REPORTING_CAPACITY;
+ 	unsigned long watermark;
+@@ -251,7 +282,7 @@
+ 				continue;
+ 
+ 			err = page_reporting_cycle(prdev, zone, order, mt,
+-						   sgl, &offset);
++						   sgl, &offset, stop);
+ 			if (err)
+ 				return err;
+ 		}
+@@ -261,11 +292,11 @@
+ 	leftover = PAGE_REPORTING_CAPACITY - offset;
+ 	if (leftover) {
+ 		sgl = &sgl[offset];
+-		err = prdev->report(prdev, sgl, leftover);
++		err = page_reporting_submit(prdev, sgl, leftover, stop);
+ 
+ 		/* flush any remaining pages out from the last report */
+ 		spin_lock_irq(&zone->lock);
+-		page_reporting_drain(prdev, sgl, leftover, !err);
++		page_reporting_drain(prdev, sgl, leftover, !err && !stop);
+ 		spin_unlock_irq(&zone->lock);
+ 	}
+ 
+@@ -297,7 +328,7 @@
+ 	sg_init_table(sgl, PAGE_REPORTING_CAPACITY);
+ 
+ 	for_each_zone(zone) {
+-		err = page_reporting_process_zone(prdev, sgl, zone);
++		err = page_reporting_process_zone(prdev, sgl, zone, 0);
+ 		if (err)
+ 			break;
+ 	}
+@@ -316,7 +347,61 @@
+ 
+ static DEFINE_MUTEX(page_reporting_mutex);
+ DEFINE_STATIC_KEY_FALSE(page_reporting_enabled);
++
++static ssize_t report_free_pages_store(struct kobject *kobj,
++				       struct kobj_attribute *attr,
++				       const char *buf, size_t count)
++{
++	struct page_reporting_dev_info *prdev;
++	struct scatterlist *sgl;
++	struct zone *zone;
++	unsigned long stop = jiffies + msecs_to_jiffies(300);
++	int err = 0;
+ 
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++	if (!mutex_trylock(&page_reporting_mutex))
++		return -EBUSY;
++	prdev = rcu_access_pointer(pr_dev_info);
++	if (!prdev) {
++		err = -ENODEV;
++		goto unlock;
++	}
++	sgl = kmalloc_array(PAGE_REPORTING_CAPACITY, sizeof(*sgl), GFP_NOWAIT);
++	if (!sgl) {
++		err = -ENOMEM;
++		goto unlock;
++	}
++	sg_init_table(sgl, PAGE_REPORTING_CAPACITY);
++	/* Zero denotes an ordinary background scan. */
++	if (!stop)
++		stop++;
++	for_each_populated_zone(zone) {
++		if (time_after_eq(jiffies, stop)) {
++			err = -EAGAIN;
++			break;
++		}
++		err = page_reporting_process_zone(prdev, sgl, zone, stop);
++		if (err)
++			break;
++	}
++	kfree(sgl);
++unlock:
++	mutex_unlock(&page_reporting_mutex);
++	return err ? err : count;
++}
++
++/* A private sysfs attribute avoids the global module parameter write lock. */
++static struct kobj_attribute report_free_pages_attr = __ATTR_WO(report_free_pages);
++
++static int __init page_reporting_snapshot_init(void)
++{
++	if (!snapshot_only)
++		return 0;
++	return sysfs_create_file(mm_kobj, &report_free_pages_attr.attr);
++}
++late_initcall(page_reporting_snapshot_init);
++
+ void page_report_offline(unsigned long start_pfn, unsigned int nr_pages)
+ {
+ 	struct page_reporting_dev_info *prdev;
+@@ -353,13 +438,14 @@
+ 	INIT_DELAYED_WORK(&prdev->work, &page_reporting_process);
+ 
+ 	/* Begin initial flush of zones */
+-	__page_reporting_request(prdev);
++	if (!snapshot_only)
++		__page_reporting_request(prdev);
+ 
+ 	/* Assign device to allow notifications */
+ 	rcu_assign_pointer(pr_dev_info, prdev);
+ 
+ 	/* enable page reporting notification */
+-	if (!static_key_enabled(&page_reporting_enabled)) {
++	if (!snapshot_only && !static_key_enabled(&page_reporting_enabled)) {
+ 		static_branch_enable(&page_reporting_enabled);
+ 		pr_info("Free page reporting enabled\n");
+ 	}
