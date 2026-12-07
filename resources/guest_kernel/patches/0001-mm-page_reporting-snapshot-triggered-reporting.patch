@@ -3,6 +3,8 @@ Subject: [PATCH] mm/page_reporting: support snapshot-triggered reporting
 Let a guest report unused memory just before a snapshot, even when those
 pages have stayed free since the last snapshot. Use the existing reporting
 queue and allocator isolation until the device acknowledges each batch.
+Request 2 drains guest per-CPU free lists and includes base pages for template
+builds. Request 1 uses the configured reporting order.
 Snapshot-only mode leaves the allocator's background notification disabled.
 
 SPDX-License-Identifier: GPL-2.0-only
@@ -125,11 +127,28 @@ SPDX-License-Identifier: GPL-2.0-only
  page_reporting_process_zone(struct page_reporting_dev_info *prdev,
 -			    struct scatterlist *sgl, struct zone *zone)
 +			    struct scatterlist *sgl, struct zone *zone,
-+			    unsigned long stop)
++			    unsigned int min_order, unsigned long stop)
  {
  	unsigned int order, mt, leftover, offset = PAGE_REPORTING_CAPACITY;
  	unsigned long watermark;
-@@ -251,7 +282,7 @@
+@@ -234,7 +265,7 @@
+ 
+ 	/* Generate minimum watermark to be able to guarantee progress */
+ 	watermark = low_wmark_pages(zone) +
+-		    (PAGE_REPORTING_CAPACITY << page_reporting_order);
++		    (PAGE_REPORTING_CAPACITY << min_order);
+ 
+ 	/*
+ 	 * Cancel request if insufficient free memory or if we failed
+@@ -244,14 +275,14 @@
+ 		return err;
+ 
+ 	/* Process each free list starting from lowest order/mt */
+-	for (order = page_reporting_order; order < MAX_ORDER; order++) {
++	for (order = min_order; order < MAX_ORDER; order++) {
+ 		for (mt = 0; mt < MIGRATE_TYPES; mt++) {
+ 			/* We do not pull pages from the isolate free list */
+ 			if (is_migrate_isolate(mt))
  				continue;
  
  			err = page_reporting_cycle(prdev, zone, order, mt,
@@ -152,19 +171,21 @@ SPDX-License-Identifier: GPL-2.0-only
  		spin_unlock_irq(&zone->lock);
  	}
  
-@@ -297,7 +328,7 @@
+@@ -297,7 +328,8 @@
  	sg_init_table(sgl, PAGE_REPORTING_CAPACITY);
  
  	for_each_zone(zone) {
 -		err = page_reporting_process_zone(prdev, sgl, zone);
-+		err = page_reporting_process_zone(prdev, sgl, zone, 0);
++		err = page_reporting_process_zone(prdev, sgl, zone,
++						  READ_ONCE(page_reporting_order), 0);
  		if (err)
  			break;
  	}
-@@ -317,6 +348,59 @@
+@@ -316,7 +348,66 @@
+ 
  static DEFINE_MUTEX(page_reporting_mutex);
  DEFINE_STATIC_KEY_FALSE(page_reporting_enabled);
- 
++
 +static ssize_t report_free_pages_store(struct kobject *kobj,
 +				       struct kobj_attribute *attr,
 +				       const char *buf, size_t count)
@@ -173,9 +194,11 @@ SPDX-License-Identifier: GPL-2.0-only
 +	struct scatterlist *sgl;
 +	struct zone *zone;
 +	unsigned long stop = jiffies + msecs_to_jiffies(300);
++	bool build = sysfs_streq(buf, "2");
++	unsigned int min_order;
 +	int err = 0;
-+
-+	if (!sysfs_streq(buf, "1"))
+ 
++	if (!build && !sysfs_streq(buf, "1"))
 +		return -EINVAL;
 +	if (!mutex_trylock(&page_reporting_mutex))
 +		return -EBUSY;
@@ -189,12 +212,16 @@ SPDX-License-Identifier: GPL-2.0-only
 +		err = -ENOMEM;
 +		goto unlock;
 +	}
++	/* A template build also reports the small pages cached by each CPU. */
++	min_order = build ? 0 : READ_ONCE(page_reporting_order);
++	if (build)
++		drain_all_pages(NULL);
 +	sg_init_table(sgl, PAGE_REPORTING_CAPACITY);
 +	/* Zero denotes an ordinary background scan. */
 +	if (!stop)
 +		stop++;
 +	for_each_populated_zone(zone) {
-+		err = page_reporting_process_zone(prdev, sgl, zone, stop);
++		err = page_reporting_process_zone(prdev, sgl, zone, min_order, stop);
 +		/* A cycle that reaches the deadline stops early without an error. */
 +		if (!err && time_after_eq(jiffies, stop))
 +			err = -EAGAIN;
@@ -221,7 +248,7 @@ SPDX-License-Identifier: GPL-2.0-only
  void page_report_offline(unsigned long start_pfn, unsigned int nr_pages)
  {
  	struct page_reporting_dev_info *prdev;
-@@ -353,13 +437,14 @@
+@@ -353,13 +444,14 @@
  	INIT_DELAYED_WORK(&prdev->work, &page_reporting_process);
  
  	/* Begin initial flush of zones */
