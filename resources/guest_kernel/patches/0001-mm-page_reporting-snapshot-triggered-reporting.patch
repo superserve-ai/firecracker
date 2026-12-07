@@ -161,11 +161,10 @@ SPDX-License-Identifier: GPL-2.0-only
  		if (err)
  			break;
  	}
-@@ -316,7 +347,61 @@
- 
+@@ -317,6 +348,59 @@
  static DEFINE_MUTEX(page_reporting_mutex);
  DEFINE_STATIC_KEY_FALSE(page_reporting_enabled);
-+
+ 
 +static ssize_t report_free_pages_store(struct kobject *kobj,
 +				       struct kobj_attribute *attr,
 +				       const char *buf, size_t count)
@@ -175,7 +174,7 @@ SPDX-License-Identifier: GPL-2.0-only
 +	struct zone *zone;
 +	unsigned long stop = jiffies + msecs_to_jiffies(300);
 +	int err = 0;
- 
++
 +	if (!sysfs_streq(buf, "1"))
 +		return -EINVAL;
 +	if (!mutex_trylock(&page_reporting_mutex))
@@ -195,11 +194,10 @@ SPDX-License-Identifier: GPL-2.0-only
 +	if (!stop)
 +		stop++;
 +	for_each_populated_zone(zone) {
-+		if (time_after_eq(jiffies, stop)) {
-+			err = -EAGAIN;
-+			break;
-+		}
 +		err = page_reporting_process_zone(prdev, sgl, zone, stop);
++		/* A cycle that reaches the deadline stops early without an error. */
++		if (!err && time_after_eq(jiffies, stop))
++			err = -EAGAIN;
 +		if (err)
 +			break;
 +	}
@@ -223,7 +221,7 @@ SPDX-License-Identifier: GPL-2.0-only
  void page_report_offline(unsigned long start_pfn, unsigned int nr_pages)
  {
  	struct page_reporting_dev_info *prdev;
-@@ -353,13 +438,14 @@
+@@ -353,13 +437,14 @@
  	INIT_DELAYED_WORK(&prdev->work, &page_reporting_process);
  
  	/* Begin initial flush of zones */
