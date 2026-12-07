@@ -1,34 +1,52 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Exact historical candidate qualification is opt-in and never selects a release.
-if [[ "${1:-}" == "--qualify-candidate" ]]; then
-  [[ "$#" == 4 ]] || { echo 'usage: --qualify-candidate source artifact-dir output-dir' >&2; exit 2; }
+# Both modes execute pinned original binaries; only synthetic fixtures are built.
+if [[ "${1:-}" == "--qualify-candidate" || "${1:-}" == "--qualify-release" ]]; then
+  [[ "$#" == 4 ]] || { echo 'usage: --qualify-{candidate,release} source artifact-dir output-dir' >&2; exit 2; }
+  qualification_mode=${1#--qualify-}
+  expected_source=76f968ebd0abf232aa89c2e7ef4be883fbae4e7b
+  if [[ "$qualification_mode" == release ]]; then
+    expected_source=2340ab2a46e94cebcead35df8c5253cbe8aace87
+  fi
   source_dir=$(realpath "$2")
   artifact_dir=$(realpath "$3")
   output_dir=$(realpath -m "$4")
   [[ ! -e "$output_dir" && $(uname -m) == x86_64 ]]
-  [[ $(git -C "$source_dir" rev-parse HEAD) == 76f968ebd0abf232aa89c2e7ef4be883fbae4e7b ]]
+  [[ $(git -C "$source_dir" rev-parse HEAD) == "$expected_source" ]]
   [[ -z $(git -C "$source_dir" status --porcelain) ]]
   scratch=$(mktemp -d)
   trap 'rm -rf -- "$scratch"' EXIT
   chmod 700 "$scratch"
   mkdir "$scratch/source" "$scratch/tools"
   git -C "$source_dir" archive HEAD | tar -x -C "$scratch/source"
-  python3 - "$artifact_dir" "$scratch/tools" <<'CANDIDATE_ARCHIVE'
+  python3 - "$artifact_dir" "$scratch/tools" "$qualification_mode" <<'CANDIDATE_ARCHIVE'
 import hashlib, json, pathlib, tarfile, sys
-root, destination = map(pathlib.Path, sys.argv[1:])
+root, destination = map(pathlib.Path, sys.argv[1:3])
+mode = sys.argv[3]
+assert mode in ("candidate", "release")
 pins = {'verification-tools.json': '46d508263d41d828454577d5a998a09e6d9388005f3ea26ebfe35c98fa8feeb0',
         'verification-tools-linux-amd64.tar.gz': 'c17feca4f14b0ea0353b2595cb2b2ab5d04d88144731d904ba3f2180f5f37bc9'}
+source = '76f968ebd0abf232aa89c2e7ef4be883fbae4e7b'
+run_id = '47625914846'
+if mode == 'release':
+    source, run_id = '2340ab2a46e94cebcead35df8c5253cbe8aace87', '47761583622'
+    pins = {
+        'firecracker.sha256': 'e8b2de83c8305173391e7dcdbd162c2a902182e519e434691ab6015ac73713e5',
+        'firecracker.tar.gz': '5f23db27696a222ea23d2f9fc5a1f5bf097e9cf481f11595db120a990de05eda',
+        'verification-tools-linux-amd64.tar.gz': '75cdd76d76a8928644eef3eb4c84a7765ada1ac32997955e8ad1f76aef2e56a5',
+        'verification-tools.json': '9aadce216f544f1eab8597de09b170a3e0925a24c4b68f155df39e7cb5fcbf96',
+        'verification-tools.sha256': 'b7dab7fed5773ed630c37bf01c70f5c9529035d96f711084e300fbdb0a38b7cf',
+    }
 for name, digest in pins.items():
     path = root / name
     assert path.is_file() and not path.is_symlink()
     assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
 manifest = json.loads((root / 'verification-tools.json').read_text())
-assert manifest['source_revision'] == '76f968ebd0abf232aa89c2e7ef4be883fbae4e7b'
+assert manifest['source_revision'] == source
 assert manifest['source_repository'] == 'superserve-ai/firecracker'
 assert manifest['architecture'] == 'amd64'
-assert manifest['producer'] == {'workflow': '.github/workflows/ci.yml', 'run_id': '47625914846', 'run_attempt': '1'}
+assert manifest['producer'] == {'workflow': '.github/workflows/ci.yml', 'run_id': run_id, 'run_attempt': '1'}
 with tarfile.open(root / 'verification-tools-linux-amd64.tar.gz', 'r:gz') as archive:
     members = archive.getmembers()
     assert len(members) == 2 and {m.name for m in members} == {'snapshot-editor', 'cpu-template-helper'}
@@ -41,6 +59,27 @@ with tarfile.open(root / 'verification-tools-linux-amd64.tar.gz', 'r:gz') as arc
         with path.open('xb') as out:
             out.write(raw)
         path.chmod(0o500)
+if mode == 'release':
+    firecracker_sha = '881721c70a5a65f92f759e91c1133811cd75f2266e8d4ef82bc5ae949e7b45b0'
+    assert (root / 'firecracker.sha256').read_text().split() == [firecracker_sha, 'firecracker']
+    assert [line.split() for line in (root / 'verification-tools.sha256').read_text().splitlines()] == [
+        [pins[name], name] for name in ('verification-tools-linux-amd64.tar.gz', 'verification-tools.json')]
+    with tarfile.open(root / 'firecracker.tar.gz', 'r:gz') as archive:
+        members = archive.getmembers()
+        assert len(members) == 1 and members[0].name == 'firecracker'
+        member = members[0]
+        assert member.isfile() and member.size == 5235072
+        assert member.mode & 0o111 and not member.mode & 0o022
+        raw = archive.extractfile(member).read()
+        assert hashlib.sha256(raw).hexdigest() == firecracker_sha
+        assert raw[:6] == b'\x7fELF\x02\x01' and int.from_bytes(raw[18:20], 'little') == 62
+        with (destination / 'firecracker').open('xb') as out:
+            out.write(raw)
+        (destination / 'firecracker').chmod(0o500)
+    (destination / 'RELEASE-ASSETS.json').write_text(json.dumps({
+        'tag': 'v1.15.23', 'source_revision': source, 'producer_run_id': run_id,
+        'release_id': 471881779, 'asset_sha256': pins, 'firecracker_sha256': firecracker_sha,
+        'tools': manifest['tools']}, sort_keys=True) + '\n')
 CANDIDATE_ARCHIVE
   mkdir -p "$scratch/source/src/vmm/examples"
   cat > "$scratch/source/src/vmm/examples/distribution-profile-fixtures.rs" <<'CANDIDATE_RUST'
@@ -143,6 +182,11 @@ import sys
 
 EDITOR_SHA = "ffb1d89ae1285bc24ad4b9b5c8f42185d4f204757be17b2f84d836af1ea9d381"
 HELPER_SHA = "60f271c5ea3ea86b1873e759e8a1c6409f14164502b35907d5558f99245ac990"
+MODE = sys.argv[6]
+assert MODE in ("candidate", "release")
+if MODE == "release":
+    EDITOR_SHA = "efabb04d349a874d736ba06fd290ea29308f7be0496e0c6843cb300bd88dc676"
+    HELPER_SHA = "18c8fd9a5d5999b4013d8a9521435dbbd613389c85d19dd0790c48e764e0005f"
 
 def run(argv, ok=True):
     result = subprocess.run([str(x) for x in argv], capture_output=True, timeout=30,
@@ -157,16 +201,27 @@ def pin(path, expected):
     assert hashlib.sha256(path.read_bytes()).hexdigest() == expected
 
 def main():
-    generator, editor, helper, source, output = map(Path, sys.argv[1:])
+    generator, editor, helper, source, output = map(Path, sys.argv[1:6])
     assert os.uname().machine == "x86_64"
     pin(editor, EDITOR_SHA)
     pin(helper, HELPER_SHA)
     assert not output.exists()
     assert run([generator, output]) == b"synthetic-snapshot-fixtures-v1\n"
+    if MODE == "release":
+        firecracker = editor.parent / "firecracker"
+        pin(firecracker, "881721c70a5a65f92f759e91c1133811cd75f2266e8d4ef82bc5ae949e7b45b0")
+        version = run([firecracker, "--version"])
+        assert version.startswith(b"Firecracker v")
+        (output / "firecracker-version.txt").write_bytes(version)
     results = []
     for count in (2, 4, 8, 16, 32):
         snapshot = output / f"vcpu-{count}.snapshot"
-        assert run([editor, "info-vmstate", "version", "--vmstate-path", snapshot]) == b"v9.0.0\n"
+        snapshot_version = run([editor, "info-vmstate", "version", "--vmstate-path", snapshot])
+        assert snapshot_version == b"v9.0.0\n"
+        if MODE == "release":
+            firecracker_snapshot_version = run([firecracker, "--describe-snapshot", snapshot])
+            assert firecracker_snapshot_version == snapshot_version
+            (output / f"vcpu-{count}.firecracker-version.txt").write_bytes(firecracker_snapshot_version)
         raw = run([editor, "info-vmstate", "vcpu-states", "--vmstate-path", snapshot])
         text = raw.decode("ascii")
         headers = re.findall(r"(?m)^vcpu ([0-9]+):$", text)
@@ -188,6 +243,8 @@ def main():
         (output / f"vcpu-{count}.decoded.txt").write_bytes(raw)
         results.append({"vcpus": count, "snapshot_sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
                         "decoded_sha256": hashlib.sha256(raw).hexdigest()})
+        if MODE == "release":
+            results[-1]["firecracker_snapshot_version_sha256"] = hashlib.sha256(firecracker_snapshot_version).hexdigest()
     for name in ("future-major", "future-minor", "wrong-architecture", "bad-crc", "truncated"):
         for operation in ("version", "vcpu-states"):
             run([editor, "info-vmstate", operation, "--vmstate-path", output / f"{name}.snapshot"], ok=False)
@@ -239,6 +296,8 @@ def main():
         results[count.bit_length()-2]["target_projection_sha256"] = hashlib.sha256(target.read_bytes()).hexdigest()
     pin(editor, EDITOR_SHA)
     pin(helper, HELPER_SHA)
+    if MODE == "release":
+        pin(firecracker, "881721c70a5a65f92f759e91c1133811cd75f2266e8d4ef82bc5ae949e7b45b0")
     (output / "RESULT.json").write_text(json.dumps({"schema_version": 1,
         "evidence": "synthetic decoding and native KVM helper projection; not guest restore or installed fleet proof",
         "snapshot_editor_sha256": EDITOR_SHA, "cpu_helper_sha256": HELPER_SHA, "cases": results}, indent=2) + "\n")
@@ -250,7 +309,7 @@ CANDIDATE_PYTHON
 import hashlib, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 for path, digest in [('source/src/vmm/examples/distribution-profile-fixtures.rs', '72d0754a2ff0dfc16da1d31911013f7eb6f883cca983b31913e59aba6a1e6112'),
-                     ('verify.py', '77bf8368f55dc7868220b9295ee72daf511212d120fae345c37bd79b535260f8')]:
+                     ('verify.py', '67ea4c2f66c46e3578b4a02ead310c9b423a456cd3ed496af0136624cb1d9ecd')]:
     assert hashlib.sha256((root / path).read_bytes()).hexdigest() == digest
 FIXTURE_PINS
   (
@@ -267,21 +326,34 @@ FIXTURE_PINS
   timeout 600 python3 "$scratch/verify.py" \
     "$scratch/source/build/cargo_target/debug/examples/distribution-profile-fixtures" \
     "$scratch/tools/snapshot-editor" "$scratch/tools/cpu-template-helper" \
-    "$scratch/source" "$output_dir"
-  python3 - "$scratch" "$output_dir" <<'EXECUTION_RECEIPT'
-import hashlib, json, pathlib, subprocess, sys
-root, output = map(pathlib.Path, sys.argv[1:])
+    "$scratch/source" "$output_dir" "$qualification_mode"
+  python3 - "$scratch" "$output_dir" "$qualification_mode" <<'EXECUTION_RECEIPT'
+import hashlib, json, os, pathlib, shutil, subprocess, sys
+root, output = map(pathlib.Path, sys.argv[1:3])
+mode = sys.argv[3]
 paths = {'cargo_lock': root / 'source/Cargo.lock',
          'generator': root / 'source/build/cargo_target/debug/examples/distribution-profile-fixtures',
          'kernel': root / 'source/src/cpu-template-helper/src/utils/mock_kernel/kernel.bin',
          'fixture_source': root / 'source/src/vmm/examples/distribution-profile-fixtures.rs',
          'verifier': root / 'verify.py'}
+compilers = {
+    'rustc': pathlib.Path(subprocess.check_output(['rustup', 'which', 'rustc'], text=True).strip()).resolve(strict=True),
+    'gcc': pathlib.Path(shutil.which('gcc')).resolve(strict=True),
+}
 receipt = {'schema_version': 1, 'source_revision': '76f968ebd0abf232aa89c2e7ef4be883fbae4e7b',
            'artifact_id': 15978080999, 'artifact_run': 47625914846,
            'compiler_versions': {name: subprocess.check_output([name, '--version'], text=True).strip() for name in ('rustc', 'gcc')},
+           'compiler_executable_sha256': {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in compilers.items()},
            'fixture_contract_sha256': 'e3780e542fa9c62cbed495d3665ebd7c909e6b8173d3029727da4ea8405689ae',
            'inputs_sha256': {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths.items()},
            'outputs_sha256': {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in output.iterdir() if path.is_file()}}
+if mode == 'release':
+    release = json.loads((root / 'tools/RELEASE-ASSETS.json').read_text())
+    receipt.update(source_revision=release['source_revision'], release=release)
+    del receipt['artifact_id'], receipt['artifact_run'], receipt['fixture_contract_sha256']
+    receipt['qualification_workflow'] = {
+        key: os.environ.get(key) for key in
+        ('GITHUB_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'GITHUB_WORKFLOW_SHA')}
 (output / 'EXECUTION.json').write_text(json.dumps(receipt, indent=2) + '\n')
 EXECUTION_RECEIPT
   exit 0
