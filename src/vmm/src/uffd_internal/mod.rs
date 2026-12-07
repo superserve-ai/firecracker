@@ -109,12 +109,13 @@ unsafe fn uffd_copy(
 }
 
 /// Creates the handler's userfaultfd and registers guest memory with it, write-protect
-/// mode included when the kernel grants `wp_features` and WP for this memory, else
-/// missing faults alone. Returns whether copies must write-protect.
+/// mode included when `wp_features` (which must hold async WP) are given and the kernel
+/// grants them and WP for this memory, else missing faults alone. Returns whether
+/// copies must write-protect.
 fn create_and_register(
     mappings: &[GuestRegionUffdMapping],
     ranges: Option<&[(u64, u64)]>,
-    wp_features: FeatureFlags,
+    wp_features: Option<FeatureFlags>,
 ) -> Result<(Uffd, bool), InternalUffdError> {
     let create = |features: FeatureFlags| {
         UffdBuilder::new()
@@ -128,17 +129,17 @@ fn create_and_register(
     // A kernel without async WP refuses the feature; one without WP for this memory
     // (hugetlbfs without PTE markers, or no arch support) refuses the registration.
     // Dropping a refused uffd unregisters whatever it had.
-    let refused = match create(wp_features) {
-        Ok(uffd) => match register_ranges(&uffd, mappings, ranges, true) {
-            Ok(()) => {
+    if let Some(features) = wp_features {
+        match create(features)
+            .and_then(|uffd| register_ranges(&uffd, mappings, ranges, true).map(|()| uffd))
+        {
+            Ok(uffd) => {
                 log::info!("uffd-internal: write-protected copies");
                 return Ok((uffd, true));
             }
-            Err(e) => e,
-        },
-        Err(e) => e,
-    };
-    log::info!("uffd-internal: plain copies, async write protection unavailable: {refused}");
+            Err(e) => log::info!("uffd-internal: plain copies, no async write protection: {e}"),
+        }
+    }
     let uffd = create(FeatureFlags::EVENT_REMOVE)?;
     register_ranges(&uffd, mappings, ranges, false)?;
     Ok((uffd, false))
@@ -513,7 +514,10 @@ pub fn setup(
         )),
         None => ranges,
     };
-    let (uffd, wp) = create_and_register(&mappings, ranges.as_deref(), WP_FEATURES)?;
+    // Without dirty tracking nothing reads the dirty log, so write protection would
+    // only add a fault per first write.
+    let wp_features = track_dirty_pages.then_some(WP_FEATURES);
+    let (uffd, wp) = create_and_register(&mappings, ranges.as_deref(), wp_features)?;
     let hole_slots = match (&ranges, cfg.hole_huge_pages) {
         (Some(r), true)
             if cfg.skip_zero_holes && track_dirty_pages && !huge_pages.is_hugetlbfs() =>
@@ -3868,7 +3872,7 @@ mod tests {
     fn wp_copies_stay_write_protected_until_the_kernel_resolves_the_first_write() {
         let ps = 4096usize;
         let (mem, mappings) = anon_guest(2 * ps);
-        let (uffd, wp) = match create_and_register(&mappings, None, WP_FEATURES) {
+        let (uffd, wp) = match create_and_register(&mappings, None, Some(WP_FEATURES)) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("skipping: userfaultfd unavailable: {e}");
@@ -3900,7 +3904,7 @@ mod tests {
         let (mem, mappings) = anon_guest(ps);
         // No kernel knows bit 63, so the feature request is refused.
         let refused = WP_FEATURES | FeatureFlags::from_bits_retain(1 << 63);
-        let (uffd, wp) = match create_and_register(&mappings, None, refused) {
+        let (uffd, wp) = match create_and_register(&mappings, None, Some(refused)) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("skipping: userfaultfd unavailable: {e}");
@@ -3919,7 +3923,7 @@ mod tests {
     /// KVM's dirty log after a guest reads page 2 and writes page 3 of memory filled by
     /// userfaultfd copies, with whether the copies write-protected.
     #[cfg(target_arch = "x86_64")]
-    fn guest_dirty_log(wp_features: FeatureFlags) -> Option<(u64, bool)> {
+    fn guest_dirty_log(wp_features: Option<FeatureFlags>) -> Option<(u64, bool)> {
         use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_userspace_memory_region};
         use kvm_ioctls::{Kvm, VcpuExit};
 
@@ -3965,16 +3969,14 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn kvm_logs_a_wp_copied_page_dirty_only_once_the_guest_writes_it() {
-        let Some((plain, false)) =
-            guest_dirty_log(WP_FEATURES | FeatureFlags::from_bits_retain(1 << 63))
-        else {
+        let Some((plain, false)) = guest_dirty_log(None) else {
             eprintln!("skipping: userfaultfd unavailable");
             return;
         };
         // A plain copy leaves the page writable, so KVM maps it writable on a read too
         // and logs it dirty: the code page and the page read, beside the page written.
         assert_eq!(plain, 0b1110);
-        match guest_dirty_log(WP_FEATURES) {
+        match guest_dirty_log(Some(WP_FEATURES)) {
             Some((wp, true)) => assert_eq!(wp, 0b1000, "only the written page"),
             _ => eprintln!("skipping WP: no async userfaultfd write protection here"),
         }
