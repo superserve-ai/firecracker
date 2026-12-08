@@ -22,7 +22,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
-use userfaultfd::{Error as UffdCrateError, Event, FeatureFlags, Uffd, UffdBuilder};
+use userfaultfd::{Error as UffdCrateError, Event, FeatureFlags, RegisterMode, Uffd, UffdBuilder};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
 use crate::persist::GuestRegionUffdMapping;
@@ -42,6 +42,108 @@ const PRECOPY_CHUNK: usize = 1 << 20;
 /// Chunks the warmer may read ahead of the fault handler's copies, bounding the
 /// memory its buffers hold at once.
 const PRECOPY_LOOKAHEAD: usize = 4;
+
+/// `UFFD_FEATURE_WP_ASYNC` (Linux 6.7): the kernel resolves a write to a write-protected
+/// page itself, with no message to the handler.
+const UFFD_FEATURE_WP_ASYNC: u64 = 1 << 15;
+/// What [`create_and_register`] asks of the kernel for write-protected copies.
+const WP_FEATURES: FeatureFlags =
+    FeatureFlags::EVENT_REMOVE.union(FeatureFlags::from_bits_retain(UFFD_FEATURE_WP_ASYNC));
+/// `UFFDIO_REGISTER_MODE_WP`, which the crate exposes only behind a feature.
+const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+/// `UFFDIO_COPY_MODE_WP`: map the copied pages write-protected.
+const UFFDIO_COPY_MODE_WP: u64 = 1 << 1;
+
+/// `struct uffdio_copy`.
+#[repr(C)]
+struct UffdioCopy {
+    dst: u64,
+    src: u64,
+    len: u64,
+    mode: u64,
+    copy: i64,
+}
+
+mod ioctl {
+    vmm_sys_util::ioctl_iowr_nr!(UFFDIO_COPY, 0xAA, 0x03, super::UffdioCopy);
+}
+
+/// A refused [`uffd_copy`]: EAGAIN after copying this many bytes, or another errno.
+#[derive(Debug)]
+enum CopyError {
+    Partial(usize),
+    Failed(i32),
+}
+
+/// `UFFDIO_COPY` of `len` bytes that wakes the faulting threads. With `wp` the pages
+/// map write-protected, so a read installs no writable mapping and KVM logs a page
+/// dirty only once the guest writes it; the async mode resolves that write in the
+/// kernel.
+///
+/// # Safety
+///
+/// `src` must be readable and `dst` within a range registered with `uffd`, for `len`
+/// bytes; with `wp`, registered in WP mode.
+unsafe fn uffd_copy(
+    uffd: &Uffd,
+    src: *const libc::c_void,
+    dst: *mut libc::c_void,
+    len: usize,
+    wp: bool,
+) -> Result<usize, CopyError> {
+    let mut arg = UffdioCopy {
+        dst: dst as u64,
+        src: src as u64,
+        len: len as u64,
+        mode: if wp { UFFDIO_COPY_MODE_WP } else { 0 },
+        copy: 0,
+    };
+    // SAFETY: `arg` is a valid uffdio_copy for the call; the caller vouches for the ranges.
+    if unsafe { libc::ioctl(uffd.as_raw_fd(), ioctl::UFFDIO_COPY(), &mut arg) } == 0 {
+        return Ok(usize::try_from(arg.copy).unwrap_or(0));
+    }
+    match std::io::Error::last_os_error().raw_os_error().unwrap_or(0) {
+        libc::EAGAIN => Err(CopyError::Partial(arg.copy as usize)),
+        errno => Err(CopyError::Failed(errno)),
+    }
+}
+
+/// Creates the handler's userfaultfd and registers guest memory with it, write-protect
+/// mode included when `wp_features` (which must hold async WP) are given and the kernel
+/// grants them and WP for this memory, else missing faults alone. Returns whether
+/// copies must write-protect.
+fn create_and_register(
+    mappings: &[GuestRegionUffdMapping],
+    ranges: Option<&[(u64, u64)]>,
+    wp_features: Option<FeatureFlags>,
+) -> Result<(Uffd, bool), InternalUffdError> {
+    let create = |features: FeatureFlags| {
+        UffdBuilder::new()
+            .require_features(features)
+            .close_on_exec(true)
+            .non_blocking(true)
+            .user_mode_only(false)
+            .create()
+            .map_err(InternalUffdError::Create)
+    };
+    // A kernel without async WP refuses the feature; one without WP for this memory
+    // (hugetlbfs without PTE markers, or no arch support) refuses the registration.
+    // Dropping a refused uffd unregisters whatever it had.
+    if let Some(features) = wp_features {
+        match create(features)
+            .and_then(|uffd| register_ranges(&uffd, mappings, ranges, true).map(|()| uffd))
+        {
+            Ok(uffd) => {
+                log::info!("uffd-internal: write-protected copies");
+                return Ok((uffd, true));
+            }
+            Err(e) => log::info!("uffd-internal: plain copies, no async write protection: {e}"),
+        }
+    }
+    let uffd = create(FeatureFlags::EVENT_REMOVE)?;
+    register_ranges(&uffd, mappings, ranges, false)?;
+    Ok((uffd, false))
+}
 
 /// Granularity of the ranges registered when zero holes are skipped. A block is
 /// registered whole if any page in it may hold data, which bounds the range count by
@@ -291,15 +393,6 @@ pub fn setup(
     let page_size = huge_pages.page_size();
     let abort_on_handler_death = cfg.abort_on_handler_death;
 
-    let mut builder = UffdBuilder::new();
-    builder.require_features(FeatureFlags::EVENT_REMOVE);
-    let uffd = builder
-        .close_on_exec(true)
-        .non_blocking(true)
-        .user_mode_only(false)
-        .create()
-        .map_err(InternalUffdError::Create)?;
-
     let mut mappings = Vec::with_capacity(guest_memory.len());
     let mut offset = 0u64;
     for region in guest_memory.iter() {
@@ -421,7 +514,10 @@ pub fn setup(
         )),
         None => ranges,
     };
-    register_ranges(&uffd, &mappings, ranges.as_deref())?;
+    // Without dirty tracking nothing reads the dirty log, so write protection would
+    // only add a fault per first write.
+    let wp_features = track_dirty_pages.then_some(WP_FEATURES);
+    let (uffd, wp) = create_and_register(&mappings, ranges.as_deref(), wp_features)?;
     let hole_slots = match (&ranges, cfg.hole_huge_pages) {
         (Some(r), true)
             if cfg.skip_zero_holes && track_dirty_pages && !huge_pages.is_hugetlbfs() =>
@@ -480,6 +576,7 @@ pub fn setup(
         present,
         page_size,
         fault_around,
+        wp,
     };
 
     // Recording disables prefetch so the captured trace reflects guest-driven access
@@ -667,7 +764,11 @@ fn register_ranges(
     uffd: &Uffd,
     mappings: &[GuestRegionUffdMapping],
     ranges: Option<&[(u64, u64)]>,
+    wp: bool,
 ) -> Result<(), InternalUffdError> {
+    let mode = RegisterMode::from_bits_retain(
+        RegisterMode::MISSING.bits() | if wp { UFFDIO_REGISTER_MODE_WP } else { 0 },
+    );
     for m in mappings {
         let (rs, re) = (m.offset, m.offset + m.size as u64);
         let whole = [(rs, re)];
@@ -675,7 +776,7 @@ fn register_ranges(
             let (s, e) = (s.max(rs), e.min(re));
             if s < e {
                 let addr = (m.base_host_virt_addr + (s - rs)) as *mut libc::c_void;
-                uffd.register(addr, (e - s) as usize)
+                uffd.register_with_mode(addr, (e - s) as usize, mode)
                     .map_err(InternalUffdError::Register)?;
             }
         }
@@ -786,6 +887,7 @@ impl Precopy {
         uffd: &Uffd,
         mappings: &[GuestRegionUffdMapping],
         page_size: usize,
+        wp: bool,
         stats: &Stats,
     ) -> PrecopyStep {
         // Clear the signal before looking, so a chunk queued after this is signalled
@@ -800,7 +902,7 @@ impl Precopy {
             },
         };
         let rest = &data[(from - start) as usize..];
-        match precopy(uffd, mappings, from, rest, page_size, stats) {
+        match precopy(uffd, mappings, from, rest, page_size, wp, stats) {
             Some((copied, skipped, yielded_at)) => {
                 self.copied += copied;
                 self.skipped += skipped;
@@ -848,6 +950,7 @@ fn start_warmer(
         present,
         page_size,
         fault_around: 0,
+        wp: false,
     };
     // Runs come from a bitmap sized to guest memory, not to these files, and setup
     // checks file sizes only for a layered restore: a shorter file would be read past
@@ -999,6 +1102,7 @@ fn precopy(
     start: u64,
     data: &[u8],
     page_size: usize,
+    wp: bool,
     stats: &Stats,
 ) -> Option<(usize, usize, Option<u64>)> {
     let (mut copied, mut skipped) = (0, 0);
@@ -1022,7 +1126,7 @@ fn precopy(
         // SAFETY: `src` is within `data` and `dst` within a region registered with this
         // UFFD, both for `n` bytes. Waking lets a vCPU already faulting on a copied page
         // resume.
-        let res = unsafe { uffd.copy(src, dst, n, true) };
+        let res = unsafe { uffd_copy(uffd, src, dst, n, wp) };
         let step = match res {
             Ok(c) => {
                 copied += c / page_size;
@@ -1032,7 +1136,7 @@ fn precopy(
                 c.max(page_size)
             }
             // Stopped at a page the guest faulted in first; the next pass skips it.
-            Err(UffdCrateError::PartiallyCopied(c)) if c > 0 && c < n => {
+            Err(CopyError::Partial(c)) if c > 0 && c < n => {
                 copied += c / page_size;
                 stats
                     .precopy_pages
@@ -1041,24 +1145,16 @@ fn precopy(
             }
             // A queued REMOVE refuses every copy until the handler loop drains it, which
             // it cannot do while this chunk runs: yield, and resume here after.
-            Err(UffdCrateError::PartiallyCopied(_)) => {
+            Err(CopyError::Partial(_)) => {
                 return Some((copied, skipped, Some(off)));
             }
             // A range the balloon unregistered splits the mapping, and a copy across
             // the split fails whole: retry this chunk a page at a time.
-            Err(UffdCrateError::CopyFailed(errno))
-                if n > page_size
-                    && std::io::Error::from(errno).raw_os_error() == Some(libc::ENOENT) =>
-            {
+            Err(CopyError::Failed(libc::ENOENT)) if n > page_size => {
                 single_until = off + n as u64;
                 0
             }
-            Err(UffdCrateError::CopyFailed(errno))
-                if matches!(
-                    std::io::Error::from(errno).raw_os_error(),
-                    Some(libc::EEXIST | libc::ENOENT)
-                ) =>
-            {
+            Err(CopyError::Failed(libc::EEXIST | libc::ENOENT)) => {
                 skipped += 1;
                 page_size
             }
@@ -1532,6 +1628,8 @@ struct Backing {
     page_size: usize,
     // Bytes of the aligned block a fault copies; 0 copies the faulting page alone.
     fault_around: usize,
+    /// Copies map pages write-protected; see [`uffd_copy`].
+    wp: bool,
 }
 
 impl Backing {
@@ -1674,7 +1772,7 @@ fn run(
 
         if pfds[0].revents == 0 {
             if let Some(p) = precopy.as_mut() {
-                match p.step(&uffd, &mappings, page_size, &stats) {
+                match p.step(&uffd, &mappings, page_size, backing.wp, &stats) {
                     PrecopyStep::Copied => {
                         precopy_queued = true;
                         continue;
@@ -1925,21 +2023,19 @@ fn prefetch_one(
     let src = backing.src_ptr(region.offset + page_offset_in_region) as *const libc::c_void;
     // SAFETY: same constraints as in `serve_pagefault` — src within snapshot mmap, dst
     // within a region registered with this UFFD.
-    let res = unsafe { uffd.copy(src, dst, page_size, true) };
+    let res = unsafe { uffd_copy(uffd, src, dst, page_size, backing.wp) };
     match res {
         Ok(_) => {
             stats.prefetch_served.fetch_add(1, Ordering::Relaxed);
         }
-        Err(UffdCrateError::PartiallyCopied(bytes))
+        Err(CopyError::Partial(bytes))
             if bytes == 0 || bytes == (-libc::EAGAIN) as usize =>
         {
             // REMOVE event queued ahead; on-demand fault path will retry, prefetch
             // does not attempt to recover.
             stats.prefetch_eagain.fetch_add(1, Ordering::Relaxed);
         }
-        Err(UffdCrateError::CopyFailed(errno))
-            if std::io::Error::from(errno).raw_os_error() == Some(libc::EEXIST) =>
-        {
+        Err(CopyError::Failed(libc::EEXIST)) => {
             // Guest already faulted this page in; expected race with on-demand path.
             stats.prefetch_eexist.fetch_add(1, Ordering::Relaxed);
         }
@@ -1991,17 +2087,15 @@ fn serve_pagefault(
     // SAFETY: `src` is within the snapshot mmap; `dst` is within a region registered with
     // this UFFD; both ranges are exactly `page_size` bytes long. Setting the wake bit
     // lets the faulting vCPU resume after the kernel installs the page.
-    let res = unsafe { uffd.copy(src, dst, page_size, true) };
+    let res = unsafe { uffd_copy(uffd, src, dst, page_size, backing.wp) };
     match res {
         Ok(_) => ServeOutcome::Served,
-        Err(UffdCrateError::PartiallyCopied(bytes))
+        Err(CopyError::Partial(bytes))
             if bytes == 0 || bytes == (-libc::EAGAIN) as usize =>
         {
             ServeOutcome::Deferred
         }
-        Err(UffdCrateError::CopyFailed(errno))
-            if std::io::Error::from(errno).raw_os_error() == Some(libc::EEXIST) =>
-        {
+        Err(CopyError::Failed(libc::EEXIST)) => {
             // Page already populated by another fault on the same address.
             ServeOutcome::Served
         }
@@ -2063,9 +2157,9 @@ fn fault_around(
     let copy = |from: u64, to: u64| {
         let src = backing.src_ptr(file_off(from)).cast::<libc::c_void>();
         let len = (to - from) as usize;
-        match unsafe { uffd.copy(src, from as *mut libc::c_void, len, true) } {
+        match unsafe { uffd_copy(uffd, src, from as *mut libc::c_void, len, backing.wp) } {
             Ok(c) => Some(c as u64 / ps),
-            Err(UffdCrateError::PartiallyCopied(c)) if c > 0 && c < len => Some(c as u64 / ps),
+            Err(CopyError::Partial(c)) if c > 0 && c < len => Some(c as u64 / ps),
             Err(_) => None,
         }
     };
@@ -2393,6 +2487,7 @@ mod tests {
             present: Some(Arc::new(pm)),
             page_size: ps,
             fault_around: 0,
+            wp: false,
         };
         let read = |pg: usize| -> u8 {
             let p = backing.src_ptr((pg * ps) as u64);
@@ -2433,6 +2528,7 @@ mod tests {
             present: Some(Arc::new(present)),
             page_size: ps,
             fault_around: 0,
+            wp: false,
         };
 
         // The resolution that, if wrong, silently corrupts guest memory: a present page
@@ -2463,6 +2559,7 @@ mod tests {
             present: None,
             page_size: ps,
             fault_around: 0,
+            wp: false,
         };
         for pg in 0..2 {
             let p = backing.src_ptr((pg * ps) as u64);
@@ -2559,6 +2656,7 @@ mod tests {
             present: Some(Arc::new(scan_present_pages(&ov_path, ps).unwrap())),
             page_size: ps,
             fault_around: 0,
+            wp: false,
         };
         #[allow(deprecated)]
         let mappings = vec![GuestRegionUffdMapping {
@@ -2626,6 +2724,7 @@ mod tests {
             present: Some(Arc::new(scan_present_pages(&ov_path, ps).unwrap())),
             page_size: ps,
             fault_around: 8 * ps,
+            wp: false,
         };
         #[allow(deprecated)]
         let mappings = vec![GuestRegionUffdMapping {
@@ -2759,7 +2858,7 @@ mod tests {
             })
             .collect();
 
-        register_ranges(&uffd, &mappings, Some(&ranges)).unwrap();
+        register_ranges(&uffd, &mappings, Some(&ranges), false).unwrap();
 
         let backing = Backing {
             overlay: mmap_snapshot(&ov_path).unwrap(),
@@ -2767,6 +2866,7 @@ mod tests {
             present: Some(present),
             page_size: ps,
             fault_around: 0,
+            wp: false,
         };
         // SAFETY: `uffd` is alive; the duplicate is owned only by the handler.
         let handler_uffd = unsafe { Uffd::from_raw_fd(libc::dup(uffd.as_raw_fd())) };
@@ -3015,7 +3115,7 @@ mod tests {
         let overlay = std::fs::read(&ov_path).unwrap();
         let chunk = &overlay[first * ps..last * ps];
         assert_eq!(
-            precopy(&uffd, &mappings, (first * ps) as u64, chunk, ps, &Stats::default()),
+            precopy(&uffd, &mappings, (first * ps) as u64, chunk, ps, false, &Stats::default()),
             Some((last - first, 0, None))
         );
 
@@ -3099,6 +3199,7 @@ mod tests {
             present: Some(Arc::clone(&present)),
             page_size: ps,
             fault_around: 0,
+            wp: false,
         };
 
         let filter: Arc<BpfProgram> = Arc::new(Vec::new());
@@ -3164,6 +3265,7 @@ mod tests {
             present: None,
             page_size: ps,
             fault_around: 0,
+            wp: false,
         };
         let ready = EventFd::new(EFD_NONBLOCK).unwrap();
         let stop = AtomicBool::new(false);
@@ -3275,6 +3377,7 @@ mod tests {
             present: None,
             page_size: hp,
             fault_around: 0,
+            wp: false,
         };
         let cold = AtomicU64::new(0);
         let (tx, rx) = mpsc::sync_channel(16);
@@ -3310,6 +3413,7 @@ mod tests {
             present: Some(Arc::new(scan_present_pages(&ov_path, ps).unwrap())),
             page_size: ps,
             fault_around: 0,
+            wp: false,
         };
         let (tx, rx) = mpsc::sync_channel(8);
         // One run across base, overlay and base again splits at each change of layer.
@@ -3404,7 +3508,7 @@ mod tests {
         }];
 
         assert_eq!(
-            precopy(&uffd, &mappings, 0, &vec![0xAAu8; total], ps, &Stats::default()),
+            precopy(&uffd, &mappings, 0, &vec![0xAAu8; total], ps, false, &Stats::default()),
             Some((npages - 1, 1, None))
         );
         let mut want = vec![true; npages];
@@ -3458,7 +3562,7 @@ mod tests {
             },
         ];
         let stats = Stats::default();
-        assert_eq!(precopy(&uffd, &mappings, 0, &vec![0xAAu8; total], ps, &stats), None);
+        assert_eq!(precopy(&uffd, &mappings, 0, &vec![0xAAu8; total], ps, false, &stats), None);
         assert_eq!(stats.snapshot().precopy_pages, 4);
         // SAFETY: unmap the region mapped above.
         unsafe { libc::munmap(mem, total) };
@@ -3521,14 +3625,14 @@ mod tests {
 
         let data = vec![0xAAu8; total];
         assert_eq!(
-            precopy(&uffd, &mappings, 0, &data, ps, &Stats::default()),
+            precopy(&uffd, &mappings, 0, &data, ps, false, &Stats::default()),
             Some((0, 0, Some(0))),
             "a queued REMOVE makes the copy yield, not skip"
         );
         assert!(matches!(uffd.read_event(), Ok(Some(Event::Remove { .. }))));
         assert_eq!(balloon.join().unwrap(), 0);
         assert_eq!(
-            precopy(&uffd, &mappings, 0, &data, ps, &Stats::default()),
+            precopy(&uffd, &mappings, 0, &data, ps, false, &Stats::default()),
             Some((npages, 0, None)),
             "once drained, the same chunk copies in full"
         );
@@ -3598,7 +3702,7 @@ mod tests {
             .iter()
             .map(|&(start, len)| {
                 let at = start as usize;
-                precopy(&uffd, &mappings, start, &overlay[at..at + len], ps, &Stats::default())
+                precopy(&uffd, &mappings, start, &overlay[at..at + len], ps, false, &Stats::default())
             })
             .collect();
         assert_eq!(copies, vec![Some((2, 1, None)), Some((1, 0, None))]);
@@ -3721,5 +3825,180 @@ mod tests {
         record_fault(Some(&mut rec), &mappings, 4096, 0x1000_0000, &stats);
         record_fault(Some(&mut rec), &mappings, 4096, 0x1000_1000, &stats);
         assert_eq!(stats.recorded_offsets.load(Ordering::Relaxed), 2);
+    }
+
+    /// An anonymous mapping of `total` bytes and its handler mapping, as guest memory.
+    fn anon_guest(total: usize) -> (*mut libc::c_void, Vec<GuestRegionUffdMapping>) {
+        // SAFETY: standard anonymous mmap of `total` bytes; checked against MAP_FAILED.
+        let mem = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mem, libc::MAP_FAILED, "mmap guest region");
+        #[allow(deprecated)]
+        let mappings = vec![GuestRegionUffdMapping {
+            base_host_virt_addr: mem as u64,
+            size: total,
+            offset: 0,
+            page_size: 4096,
+            page_size_kib: 4096,
+        }];
+        (mem, mappings)
+    }
+
+    /// Whether the page at `addr` is userfaultfd write-protected (pagemap bit 57).
+    fn uffd_wp(addr: *const libc::c_void) -> bool {
+        use std::os::unix::fs::FileExt;
+        let mut entry = [0u8; 8];
+        std::fs::File::open("/proc/self/pagemap")
+            .unwrap()
+            .read_exact_at(&mut entry, addr as u64 / 4096 * 8)
+            .unwrap();
+        u64::from_ne_bytes(entry) >> 57 & 1 == 1
+    }
+
+    /// Whether this host must grant write-protected copies: x86_64 on Linux 6.7 or later,
+    /// where async WP exists for anonymous memory. A fallback there is a bug, not a skip.
+    fn wp_required() -> bool {
+        // SAFETY: `uname` fills the zeroed struct it is given.
+        let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        if !cfg!(target_arch = "x86_64") || unsafe { libc::uname(&mut u) } != 0 {
+            return false;
+        }
+        // SAFETY: `release` is NUL-terminated by uname.
+        let release = unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) };
+        let mut v = release.to_str().unwrap_or("").split(['.', '-']);
+        let mut next = || v.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        (next(), next()) >= (6, 7)
+    }
+
+    #[test]
+    fn uffdio_copy_request_matches_the_linux_uapi() {
+        assert_eq!(ioctl::UFFDIO_COPY(), 0xC028_AA03);
+    }
+
+    #[test]
+    fn wp_copies_stay_write_protected_until_the_kernel_resolves_the_first_write() {
+        let ps = 4096usize;
+        let (mem, mappings) = anon_guest(2 * ps);
+        let (uffd, wp) = match create_and_register(&mappings, None, Some(WP_FEATURES)) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipping: userfaultfd unavailable: {e}");
+                return;
+            }
+        };
+        if !wp {
+            assert!(!wp_required(), "this kernel offers async WP, yet copies fell back");
+            eprintln!("skipping: no async userfaultfd write protection on this kernel");
+            return;
+        }
+        let src = vec![0xAAu8; ps];
+        // SAFETY: `src` holds a page and `mem` is registered in WP mode.
+        unsafe { uffd_copy(&uffd, src.as_ptr().cast(), mem, ps, true) }.unwrap();
+        // SAFETY: the page was just installed.
+        assert_eq!(unsafe { *mem.cast::<u8>() }, 0xAA);
+        assert!(uffd_wp(mem), "a read leaves the page write-protected");
+        // No handler runs here: async mode resolves the write without one.
+        // SAFETY: as above.
+        unsafe { *mem.cast::<u8>() = 1 };
+        assert!(!uffd_wp(mem), "the first write lifts write protection");
+        assert!(uffd.read_event().unwrap().is_none(), "no message for the write");
+        // SAFETY: unmap the region mapped above.
+        unsafe { libc::munmap(mem, 2 * ps) };
+    }
+
+    #[test]
+    fn refused_wp_features_fall_back_to_plain_copies() {
+        let ps = 4096usize;
+        let (mem, mappings) = anon_guest(ps);
+        // No kernel knows bit 63, so the feature request is refused.
+        let refused = WP_FEATURES | FeatureFlags::from_bits_retain(1 << 63);
+        let (uffd, wp) = match create_and_register(&mappings, None, Some(refused)) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipping: userfaultfd unavailable: {e}");
+                return;
+            }
+        };
+        assert!(!wp);
+        let src = vec![0xAAu8; ps];
+        // SAFETY: `src` holds a page and `mem` is registered.
+        unsafe { uffd_copy(&uffd, src.as_ptr().cast(), mem, ps, false) }.unwrap();
+        assert!(!uffd_wp(mem));
+        // SAFETY: unmap the region mapped above.
+        unsafe { libc::munmap(mem, ps) };
+    }
+
+    /// KVM's dirty log after a guest reads page 2 and writes page 3 of memory filled by
+    /// userfaultfd copies, with whether the copies write-protected.
+    #[cfg(target_arch = "x86_64")]
+    fn guest_dirty_log(wp_features: Option<FeatureFlags>) -> Option<(u64, bool)> {
+        use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_userspace_memory_region};
+        use kvm_ioctls::{Kvm, VcpuExit};
+
+        let ps = 4096usize;
+        let total = 4 * ps;
+        let (mem, mappings) = anon_guest(total);
+        let (uffd, wp) = create_and_register(&mappings, None, wp_features).ok()?;
+        // Real mode at 0x1000: mov al, [0x2000]; mov [0x3000], al; hlt.
+        let mut image = vec![0u8; total];
+        image[ps..ps + 7].copy_from_slice(&[0xa0, 0x00, 0x20, 0xa2, 0x00, 0x30, 0xf4]);
+        // SAFETY: `image` and `mem` are both `total` bytes; `mem` is registered.
+        unsafe { uffd_copy(&uffd, image.as_ptr().cast(), mem, total, wp) }.unwrap();
+
+        let kvm = Kvm::new().unwrap();
+        let vm = kvm.create_vm().unwrap();
+        let region = kvm_userspace_memory_region {
+            slot: 0,
+            flags: KVM_MEM_LOG_DIRTY_PAGES,
+            guest_phys_addr: 0,
+            memory_size: total as u64,
+            userspace_addr: mem as u64,
+        };
+        // SAFETY: `mem` stays mapped until the VM is dropped below.
+        unsafe { vm.set_user_memory_region(region) }.unwrap();
+        let mut vcpu = vm.create_vcpu(0).unwrap();
+        let mut sregs = vcpu.get_sregs().unwrap();
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        vcpu.set_sregs(&sregs).unwrap();
+        let mut regs = vcpu.get_regs().unwrap();
+        regs.rip = ps as u64;
+        regs.rflags = 2;
+        vcpu.set_regs(&regs).unwrap();
+        assert!(matches!(vcpu.run().unwrap(), VcpuExit::Hlt));
+        let dirty = vm.get_dirty_log(0, total).unwrap()[0];
+        drop(vcpu);
+        drop(vm);
+        // SAFETY: the VM no longer maps the region.
+        unsafe { libc::munmap(mem, total) };
+        Some((dirty, wp))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn kvm_logs_a_wp_copied_page_dirty_only_once_the_guest_writes_it() {
+        let Some((plain, false)) = guest_dirty_log(None) else {
+            eprintln!("skipping: userfaultfd unavailable");
+            return;
+        };
+        // A plain copy leaves the page writable, so KVM maps it writable on a read too
+        // and logs it dirty: the code page and the page read, beside the page written.
+        assert_eq!(plain, 0b1110);
+        match guest_dirty_log(Some(WP_FEATURES)) {
+            Some((wp, true)) => assert_eq!(wp, 0b1000, "only the written page"),
+            _ => {
+                assert!(!wp_required(), "this kernel offers async WP, yet copies fell back");
+                eprintln!("skipping WP: no async userfaultfd write protection here");
+            }
+        }
     }
 }
