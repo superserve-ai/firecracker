@@ -150,6 +150,7 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
                 base_path: None,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             }
         }
     };
@@ -390,6 +391,7 @@ mod tests {
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -434,6 +436,7 @@ mod tests {
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: true,
             resume_vm: false,
@@ -479,6 +482,7 @@ mod tests {
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -529,6 +533,7 @@ mod tests {
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -573,6 +578,7 @@ mod tests {
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: true,

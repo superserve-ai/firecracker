@@ -8,10 +8,11 @@
 //! file. The snapshot is mapped `MAP_PRIVATE` without `MAP_POPULATE` so pages stay
 //! demand-paged from disk.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use userfaultfd::{Error as UffdCrateError, Event, FeatureFlags, RegisterMode, Uffd, UffdBuilder};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
@@ -273,6 +274,35 @@ pub struct Config {
     /// Hand the zero holes to KVM as memory slots without dirty logging; see
     /// [`Handler::hole_slots`].
     pub hole_huge_pages: bool,
+    /// Serve the memory files while they are still being filled; see [`ChunkServer`].
+    pub chunk_server: Option<ChunkServer>,
+}
+
+/// A chunk server fills the memory files while the guest runs. A fault on a chunk
+/// whose `<file>.local` bit is clear waits while the handler asks the server for it;
+/// the server makes it local and answers, and the handler sets the bit and serves.
+#[derive(Clone, Debug)]
+pub struct ChunkServer {
+    /// Unix stream socket the server listens on.
+    pub socket_path: PathBuf,
+    /// Chunk size in bytes; a multiple of the page size.
+    pub chunk_size: u64,
+    /// A chunk unanswered this long is asked for again, as urgent.
+    pub soft_timeout: Duration,
+    /// A chunk a fault has waited on this long fails the handler: Firecracker exits
+    /// with [`HYDRATE_FAILED_EXIT_CODE`] rather than leave the guest frozen.
+    pub hard_timeout: Duration,
+}
+
+impl Default for ChunkServer {
+    fn default() -> Self {
+        Self {
+            socket_path: PathBuf::new(),
+            chunk_size: 2 << 20,
+            soft_timeout: Duration::from_secs(2),
+            hard_timeout: Duration::from_secs(30),
+        }
+    }
 }
 
 /// Owning handle for a handler thread. Drop signals shutdown and joins the thread.
@@ -366,6 +396,10 @@ pub enum InternalUffdError {
     LayeredSetup(std::io::Error),
     /// Invalid fault_around_kib {0}: must be 0 or a power of two from 8 to 2048
     FaultAroundInvalid(u32),
+    /// Invalid chunk_size {0}: must be a non-zero multiple of the page size
+    ChunkSizeInvalid(u64),
+    /// Failed to set up the chunk server: {0}
+    ChunkServer(std::io::Error),
 }
 
 /// Allocate anonymous guest memory, create + register a userfaultfd, and start a handler
@@ -392,6 +426,13 @@ pub fn setup(
     }
     let page_size = huge_pages.page_size();
     let abort_on_handler_death = cfg.abort_on_handler_death;
+    if let Some(cs) = cfg
+        .chunk_server
+        .as_ref()
+        .filter(|cs| cs.chunk_size == 0 || !cs.chunk_size.is_multiple_of(page_size as u64))
+    {
+        return Err(InternalUffdError::ChunkSizeInvalid(cs.chunk_size));
+    }
 
     let mut mappings = Vec::with_capacity(guest_memory.len());
     let mut offset = 0u64;
@@ -455,6 +496,13 @@ pub fn setup(
                         cfg.snapshot_path
                     )));
                 }
+                // A still-filling overlay's extents say nothing about presence.
+                None if cfg.chunk_server.is_some() => {
+                    return Err(InternalUffdError::LayeredInvalid(format!(
+                        "no presence side-car next to {:?} for a chunk-served restore",
+                        cfg.snapshot_path
+                    )));
+                }
                 None => {
                     log::warn!(
                         "uffd-internal: no presence side-car next to {:?}; falling back \
@@ -479,7 +527,8 @@ pub fn setup(
     let present = present.map(Arc::new);
     // Recording registers everything so the trace sees every first touch. An
     // optimization only: if the scan fails, the restore registers whole regions.
-    let ranges = if cfg.skip_zero_holes && cfg.record_to.is_none() {
+    // A hole in a still-filling file may be data not fetched yet, not zeros.
+    let ranges = if cfg.skip_zero_holes && cfg.record_to.is_none() && cfg.chunk_server.is_none() {
         let zero_src = cfg.base_path.as_deref().unwrap_or(&cfg.snapshot_path);
         let mapped = base.as_ref().unwrap_or(&overlay);
         let started = Instant::now();
@@ -544,6 +593,24 @@ pub fn setup(
         }
         _ => None,
     };
+    let local = match &cfg.chunk_server {
+        Some(cs) => Some(LocalChunks {
+            size: cs.chunk_size,
+            layers: [
+                read_local_sidecar(&cfg.snapshot_path, overlay.size, cs.chunk_size)?,
+                match (&cfg.base_path, &base) {
+                    (Some(p), Some(b)) => read_local_sidecar(p, b.size, cs.chunk_size)?,
+                    _ => None,
+                },
+            ],
+        }),
+        None => None,
+    };
+    // Connected here, so a server that isn't listening fails the load, not a fault.
+    let client = match &cfg.chunk_server {
+        Some(cs) => Some(ChunkClient::connect(cs).map_err(InternalUffdError::ChunkServer)?),
+        None => None,
+    };
     let stats = Arc::new(Stats::default());
     let (precopy, warmer) = match warm_plan {
         Some((copy, base, cached_only)) => match start_warmer(
@@ -553,6 +620,7 @@ pub fn setup(
             npages,
             page_size,
             cached_only,
+            local.clone(),
             Arc::clone(&stats),
             Arc::clone(&vmm_filter),
         ) {
@@ -577,6 +645,7 @@ pub fn setup(
         page_size,
         fault_around,
         wp,
+        local,
     };
 
     // Recording disables prefetch so the captured trace reflects guest-driven access
@@ -630,22 +699,26 @@ pub fn setup(
                     shutdown_rx,
                     drain_rx,
                     precopy,
+                    client,
                 )
             }))
             .unwrap_or_else(|_| {
                 log::error!("uffd-internal: handler thread panicked");
                 HandlerExit::Unexpected
             });
-            if clean == HandlerExit::Unexpected {
-                // Handler gone while the guest may still fault. Log always; abort only
-                // when gated on, so the VM dies visibly instead of hanging silently.
-                log::error!("uffd-internal: handler exited unexpectedly");
-                if abort_on_handler_death {
-                    log::error!(
-                        "uffd-internal: aborting Firecracker so the dead VM is surfaced, not frozen"
-                    );
-                    std::process::exit(UFFD_HANDLER_DEATH_EXIT_CODE);
-                }
+            let code = match clean {
+                HandlerExit::Clean => return,
+                HandlerExit::Unexpected => UFFD_HANDLER_DEATH_EXIT_CODE,
+                HandlerExit::HydrateFailed => HYDRATE_FAILED_EXIT_CODE,
+            };
+            // Handler gone while the guest may still fault. Log always; abort only
+            // when gated on, so the VM dies visibly instead of hanging silently.
+            log::error!("uffd-internal: handler exited unexpectedly ({clean:?})");
+            if abort_on_handler_death {
+                log::error!(
+                    "uffd-internal: aborting Firecracker so the dead VM is surfaced, not frozen"
+                );
+                std::process::exit(code);
             }
         })
         .map_err(InternalUffdError::SpawnThread)?;
@@ -936,6 +1009,7 @@ fn start_warmer(
     npages: usize,
     page_size: usize,
     cached_only: bool,
+    local: Option<LocalChunks>,
     stats: Arc<Stats>,
     vmm_filter: Arc<BpfProgram>,
 ) -> std::io::Result<(Precopy, (Arc<AtomicBool>, thread::JoinHandle<()>))> {
@@ -951,6 +1025,7 @@ fn start_warmer(
         page_size,
         fault_around: 0,
         wp: false,
+        local,
     };
     // Runs come from a bitmap sized to guest memory, not to these files, and setup
     // checks file sizes only for a layered restore: a shorter file would be read past
@@ -1018,10 +1093,15 @@ fn warm(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            // A page not local yet is left to the guest's fault.
+            if source.missing(off).is_some() {
+                off += ps;
+                continue;
+            }
             let layer = from_overlay(off);
             let limit = end.min(off + PRECOPY_CHUNK as u64);
             let mut next = off + ps;
-            while next < limit && from_overlay(next) == layer {
+            while next < limit && from_overlay(next) == layer && source.missing(next).is_none() {
                 next += ps;
             }
             let n = (next - off) as usize;
@@ -1630,9 +1710,24 @@ struct Backing {
     fault_around: usize,
     /// Copies map pages write-protected; see [`uffd_copy`].
     wp: bool,
+    /// Which chunks of each layer are local; None when every file is.
+    local: Option<LocalChunks>,
 }
 
 impl Backing {
+    /// The chunk, as (layer, index), that must be fetched before the page at
+    /// `file_offset` can be served; None when it is local.
+    fn missing(&self, file_offset: u64) -> Option<ChunkKey> {
+        let local = self.local.as_ref()?;
+        let layer = match (&self.base, &self.present) {
+            (Some(_), Some(p)) if !p.is_set((file_offset / self.page_size as u64) as usize) => 1,
+            _ => 0,
+        };
+        let idx = file_offset / local.size;
+        let bits = local.layers[layer as usize].as_ref()?;
+        (!bits.is_set(idx)).then_some((layer, idx))
+    }
+
     /// Source pointer for the page at `file_offset`: the overlay if the page is
     /// present there (or there is no base), else the base. The two layers are the
     /// same logical size, so `file_offset` is in bounds for whichever is chosen.
@@ -1661,6 +1756,10 @@ impl Backing {
 /// error") — chosen so the cause is recognizable in logs/process monitoring.
 const UFFD_HANDLER_DEATH_EXIT_CODE: i32 = 70;
 
+/// Exit code when a chunk the guest waits on can't be fetched within the hard
+/// timeout (gated like [`UFFD_HANDLER_DEATH_EXIT_CODE`]).
+pub const HYDRATE_FAILED_EXIT_CODE: i32 = 71;
+
 /// How the handler loop ended. `Clean` is an intentional teardown (the orchestrator
 /// signalled shutdown, or Firecracker unmapped the regions as the VM goes away).
 /// `Unexpected` is any error path — the handler can no longer serve faults while the
@@ -1669,6 +1768,8 @@ const UFFD_HANDLER_DEATH_EXIT_CODE: i32 = 70;
 enum HandlerExit {
     Clean,
     Unexpected,
+    /// A chunk the guest needs could not be fetched in time.
+    HydrateFailed,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1684,6 +1785,7 @@ fn run(
     shutdown_rx: mpsc::Receiver<()>,
     drain_rx: mpsc::Receiver<mpsc::SyncSender<()>>,
     mut precopy: Option<Precopy>,
+    mut client: Option<ChunkClient>,
 ) -> HandlerExit {
     // Apply the same seccomp filter as the VMM thread before serving any events.
     if let Err(e) = apply_filter(vmm_filter.as_slice()) {
@@ -1743,12 +1845,30 @@ fn run(
             POLL_TIMEOUT_MS
         };
 
+        // Ask for the chunks deferred faults wait on, before sleeping on the answer.
+        if let Some(c) = client.as_mut() {
+            let wanted = deferred
+                .iter()
+                .filter_map(|&a| file_offset(&mappings, page_size, a))
+                .filter_map(|off| backing.missing(off))
+                .collect();
+            if let Err((layer, idx)) = c.sync(wanted, Instant::now()) {
+                log::error!("uffd-internal: chunk {idx} of layer {layer} not fetched in time");
+                return HandlerExit::HydrateFailed;
+            }
+        }
+
         let precopy_pollfd = libc::pollfd {
             fd: precopy.as_ref().map_or(-1, |p| p.ready.as_raw_fd()),
             events: libc::POLLIN,
             revents: 0,
         };
-        let mut pfds = [pollfd, precopy_pollfd];
+        let chunk_pollfd = libc::pollfd {
+            fd: client.as_ref().map_or(-1, ChunkClient::fd),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut pfds = [pollfd, precopy_pollfd, chunk_pollfd];
         // SAFETY: pfds is an array on this stack frame; poll ignores a negative fd.
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, poll_timeout) };
         if n < 0 {
@@ -1758,6 +1878,11 @@ fn run(
             }
             log::error!("uffd-internal: poll failed: {err}");
             return HandlerExit::Unexpected;
+        }
+        if pfds[2].revents != 0 {
+            if let (Some(c), Some(local)) = (client.as_mut(), backing.local.as_ref()) {
+                c.receive(local);
+            }
         }
 
         retry_deferred(
@@ -1856,6 +1981,7 @@ fn retry_deferred(
                 stats.faults_deferred.fetch_add(1, Ordering::Relaxed);
                 still_deferred.push(addr);
             }
+            ServeOutcome::Waiting => still_deferred.push(addr),
             ServeOutcome::FailedTransient => {
                 stats.faults_failed_transient.fetch_add(1, Ordering::Relaxed);
             }
@@ -1941,6 +2067,7 @@ fn handle_event(
                     stats.faults_deferred.fetch_add(1, Ordering::Relaxed);
                     deferred.push(addr_u64);
                 }
+                ServeOutcome::Waiting => deferred.push(addr_u64),
                 ServeOutcome::FailedTransient => {
                     stats.faults_failed_transient.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1962,6 +2089,9 @@ fn serve_timed(
     addr: u64,
     stats: &Stats,
 ) -> ServeOutcome {
+    if file_offset(mappings, page_size, addr).is_some_and(|off| backing.missing(off).is_some()) {
+        return ServeOutcome::Waiting;
+    }
     let started = Instant::now();
     let outcome = match fault_around(uffd, mappings, backing, page_size, addr) {
         Some(extra) => {
@@ -2017,6 +2147,9 @@ fn prefetch_one(
         None => return,
     };
     let page_offset_in_region = (offset - region.offset) & !((page_size as u64) - 1);
+    if backing.missing(region.offset + page_offset_in_region).is_some() {
+        return;
+    }
     let dst = (region.base_host_virt_addr + page_offset_in_region) as *mut libc::c_void;
     // Layered: resolve the page to the overlay or base. `region.offset +
     // page_offset_in_region` is bounded by the region's file extent.
@@ -2058,6 +2191,8 @@ enum ServeOutcome {
     /// Servicing failed in an unexpected way (already logged); the page is not resident
     /// and there is no immediate path to fix it.
     FailedTransient,
+    /// The page's chunk is not local yet; retried once the chunk server makes it so.
+    Waiting,
 }
 
 fn serve_pagefault(
@@ -2143,12 +2278,13 @@ fn fault_around(
     let lo_addr = page_addr - (file_off(page_addr) & (block - 1));
     let lo = lo_addr.max(region.base_host_virt_addr);
     let hi = (lo_addr + block).min(region_end);
+    let same = |a: u64| source(a) == fault_source && backing.missing(file_off(a)).is_none();
     let mut end = page_addr + ps;
-    while end < hi && source(end) == fault_source {
+    while end < hi && same(end) {
         end += ps;
     }
     let mut start = page_addr;
-    while start > lo && source(start - ps) == fault_source {
+    while start > lo && same(start - ps) {
         start -= ps;
     }
     // SAFETY (both copies): the sources lie in the file chosen for every page of the
@@ -2169,6 +2305,257 @@ fn fault_around(
     }
     let behind = if start < page_addr { copy(start, page_addr).unwrap_or(0) } else { 0 };
     Some(ahead - 1 + behind)
+}
+
+/// The guest-memory file offset of the page holding `addr`.
+fn file_offset(mappings: &[GuestRegionUffdMapping], page_size: usize, addr: u64) -> Option<u64> {
+    let page_addr = addr & !((page_size as u64) - 1);
+    mappings
+        .iter()
+        .find(|r| page_addr >= r.base_host_virt_addr && page_addr < r.base_host_virt_addr + r.size as u64)
+        .map(|r| r.offset + (page_addr - r.base_host_virt_addr))
+}
+
+/// A chunk of one memory file: (layer, index), layer 0 the overlay (or only file)
+/// and 1 the base.
+type ChunkKey = (u8, u64);
+
+/// One bit per chunk, set once the chunk is local. Bits only ever get set, so a
+/// reader that saw one set may read the chunk from then on.
+#[derive(Debug)]
+struct ChunkBits(Vec<AtomicU64>);
+
+impl ChunkBits {
+    fn is_set(&self, i: u64) -> bool {
+        let w = (i >> 6) as usize;
+        // Out of range reads as local: the file has no chunk there to fetch.
+        self.0
+            .get(w)
+            .is_none_or(|w| w.load(Ordering::Acquire) & (1 << (i & 63)) != 0)
+    }
+    fn set(&self, i: u64) -> bool {
+        match self.0.get((i >> 6) as usize) {
+            Some(w) => {
+                w.fetch_or(1 << (i & 63), Ordering::Release);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The chunk size and, per layer, which chunks are local (None: all of them).
+#[derive(Clone, Debug)]
+struct LocalChunks {
+    size: u64,
+    layers: [Option<Arc<ChunkBits>>; 2],
+}
+
+/// `<path>.local`: the chunks of a still-filling memory file that are local.
+pub fn local_sidecar_path(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".local");
+    PathBuf::from(p)
+}
+
+/// Reads `path`'s `.local` side-car: little-endian u64 words, one bit per chunk of
+/// the `file_size`-byte file. None when there is none: the file is wholly local.
+fn read_local_sidecar(
+    path: &Path,
+    file_size: usize,
+    chunk_size: u64,
+) -> Result<Option<Arc<ChunkBits>>, InternalUffdError> {
+    let bytes = match std::fs::read(local_sidecar_path(path)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(InternalUffdError::ChunkServer(e)),
+    };
+    let words = (file_size as u64).div_ceil(chunk_size).div_ceil(64) as usize;
+    if bytes.len() != words * 8 {
+        return Err(InternalUffdError::ChunkServer(std::io::Error::other(format!(
+            "{:?}: {} bytes, want {} for {file_size} bytes in {chunk_size}-byte chunks",
+            local_sidecar_path(path),
+            bytes.len(),
+            words * 8
+        ))));
+    }
+    Ok(Some(Arc::new(ChunkBits(
+        bytes
+            .chunks_exact(8)
+            .map(|w| AtomicU64::new(u64::from_le_bytes(w.try_into().unwrap())))
+            .collect(),
+    ))))
+}
+
+/// Chunk-server messages are 16 bytes: op, layer, priority, 5 reserved, then the
+/// little-endian chunk index. The handler sends `CHUNK_FETCH`; the server sends
+/// `CHUNK_READY` once a chunk is local, asked for or not.
+const CHUNK_MSG_LEN: usize = 16;
+const CHUNK_FETCH: u8 = 1;
+const CHUNK_READY: u8 = 2;
+/// Fetch priorities: a guest fault, then the same fault past the soft timeout.
+const PRIORITY_FAULT: u8 = 0;
+const PRIORITY_URGENT: u8 = 1;
+/// Least time between reconnects to a server that went away.
+const RECONNECT_INTERVAL: Duration = Duration::from_millis(100);
+
+fn chunk_msg(op: u8, (layer, idx): ChunkKey, priority: u8) -> [u8; CHUNK_MSG_LEN] {
+    let mut m = [0u8; CHUNK_MSG_LEN];
+    m[0] = op;
+    m[1] = layer;
+    m[2] = priority;
+    m[8..].copy_from_slice(&idx.to_le_bytes());
+    m
+}
+
+/// A chunk faults wait on: when they began waiting, and when it was last asked for.
+#[derive(Debug)]
+struct Wait {
+    since: Instant,
+    asked: Option<Instant>,
+}
+
+/// The handler's end of the chunk-server socket. Runs on the handler thread, so it
+/// uses only syscalls the VMM's seccomp filter allows: AF_UNIX stream `socket` and
+/// `connect`, and `sendto`/`recvfrom`, never blocking.
+#[derive(Debug)]
+struct ChunkClient {
+    path: PathBuf,
+    sock: Option<UnixStream>,
+    connected_at: Instant,
+    rbuf: Vec<u8>,
+    soft: Duration,
+    hard: Duration,
+    waiting: HashMap<ChunkKey, Wait>,
+}
+
+impl ChunkClient {
+    fn connect(cs: &ChunkServer) -> std::io::Result<Self> {
+        Ok(Self {
+            sock: Some(UnixStream::connect(&cs.socket_path)?),
+            path: cs.socket_path.clone(),
+            connected_at: Instant::now(),
+            rbuf: Vec::new(),
+            soft: cs.soft_timeout,
+            hard: cs.hard_timeout,
+            waiting: HashMap::new(),
+        })
+    }
+
+    fn fd(&self) -> i32 {
+        self.sock.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    }
+
+    /// Drops the connection; every waiting chunk is asked for again on reconnect.
+    fn disconnect(&mut self, why: &str) {
+        log::warn!("uffd-internal: chunk server connection lost: {why}");
+        self.sock = None;
+        self.rbuf.clear();
+        self.waiting.values_mut().for_each(|w| w.asked = None);
+    }
+
+    /// Tracks the chunks faults wait on: asks for new ones, asks again as urgent for
+    /// any unanswered past the soft timeout, and reconnects if the server went away.
+    /// Err names a chunk waited on past the hard timeout.
+    fn sync(&mut self, wanted: HashSet<ChunkKey>, now: Instant) -> Result<(), ChunkKey> {
+        self.waiting.retain(|k, _| wanted.contains(k));
+        for key in wanted {
+            self.waiting.entry(key).or_insert(Wait { since: now, asked: None });
+        }
+        if let Some((&key, _)) = self
+            .waiting
+            .iter()
+            .find(|(_, w)| now.duration_since(w.since) >= self.hard)
+        {
+            return Err(key);
+        }
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        if self.sock.is_none() && now.duration_since(self.connected_at) >= RECONNECT_INTERVAL {
+            self.connected_at = now;
+            match UnixStream::connect(&self.path) {
+                Ok(s) => self.sock = Some(s),
+                Err(e) => log::debug!("uffd-internal: chunk server reconnect: {e}"),
+            }
+        }
+        let soft = self.soft;
+        let due: Vec<(ChunkKey, u8)> = self
+            .waiting
+            .iter()
+            .filter_map(|(&k, w)| match w.asked {
+                None => Some((k, PRIORITY_FAULT)),
+                Some(t) if now.duration_since(t) >= soft => Some((k, PRIORITY_URGENT)),
+                Some(_) => None,
+            })
+            .collect();
+        for (key, priority) in due {
+            let Some(sock) = &self.sock else { break };
+            let msg = chunk_msg(CHUNK_FETCH, key, priority);
+            // SAFETY: `msg` is a live buffer of the length given.
+            let n = unsafe {
+                libc::send(
+                    sock.as_raw_fd(),
+                    msg.as_ptr().cast(),
+                    msg.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            match n {
+                n if n == CHUNK_MSG_LEN as isize => {
+                    if let Some(w) = self.waiting.get_mut(&key) {
+                        w.asked = Some(now);
+                    }
+                }
+                // Full send buffer: asked again on the next pass.
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock => {
+                    break;
+                }
+                // A short send breaks framing, as does any other error.
+                _ => {
+                    self.disconnect("send failed");
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads every queued message and marks each ready chunk local.
+    fn receive(&mut self, local: &LocalChunks) {
+        let mut buf = [0u8; 64 * CHUNK_MSG_LEN];
+        loop {
+            let Some(sock) = &self.sock else { return };
+            // SAFETY: `buf` is a live buffer of the length given.
+            let n = unsafe {
+                libc::recv(sock.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
+            };
+            match n {
+                0 => return self.disconnect("closed by server"),
+                n if n > 0 => self.rbuf.extend_from_slice(&buf[..n as usize]),
+                _ => match std::io::Error::last_os_error() {
+                    e if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    e if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    e => return self.disconnect(&e.to_string()),
+                },
+            }
+        }
+        let whole = self.rbuf.len() - self.rbuf.len() % CHUNK_MSG_LEN;
+        for m in self.rbuf[..whole].chunks_exact(CHUNK_MSG_LEN) {
+            let (op, layer) = (m[0], m[1]);
+            let idx = u64::from_le_bytes(m[8..].try_into().unwrap());
+            let bits = local.layers.get(layer as usize).and_then(Option::as_ref);
+            if op != CHUNK_READY || !bits.is_some_and(|b| b.set(idx)) {
+                // Nothing reads an unknown chunk; ignoring it is safe.
+                if op == CHUNK_READY && bits.is_some() {
+                    log::warn!("uffd-internal: chunk server sent unknown chunk {idx} of layer {layer}");
+                }
+                continue;
+            }
+            self.waiting.remove(&(layer, idx));
+        }
+        self.rbuf.drain(..whole);
+    }
 }
 
 fn unregister_range(uffd: &Uffd, start: *mut libc::c_void, end: *mut libc::c_void, page_size: usize) {
@@ -2284,6 +2671,7 @@ pub fn config_from_paths(
         prefetch_resident,
         transparent_huge_pages: false,
         hole_huge_pages: false,
+        chunk_server: None,
     }
 }
 
@@ -2488,6 +2876,7 @@ mod tests {
             page_size: ps,
             fault_around: 0,
             wp: false,
+            local: None,
         };
         let read = |pg: usize| -> u8 {
             let p = backing.src_ptr((pg * ps) as u64);
@@ -2529,6 +2918,7 @@ mod tests {
             page_size: ps,
             fault_around: 0,
             wp: false,
+            local: None,
         };
 
         // The resolution that, if wrong, silently corrupts guest memory: a present page
@@ -2560,6 +2950,7 @@ mod tests {
             page_size: ps,
             fault_around: 0,
             wp: false,
+            local: None,
         };
         for pg in 0..2 {
             let p = backing.src_ptr((pg * ps) as u64);
@@ -2657,6 +3048,7 @@ mod tests {
             page_size: ps,
             fault_around: 0,
             wp: false,
+            local: None,
         };
         #[allow(deprecated)]
         let mappings = vec![GuestRegionUffdMapping {
@@ -2725,6 +3117,7 @@ mod tests {
             page_size: ps,
             fault_around: 8 * ps,
             wp: false,
+            local: None,
         };
         #[allow(deprecated)]
         let mappings = vec![GuestRegionUffdMapping {
@@ -2867,6 +3260,7 @@ mod tests {
             page_size: ps,
             fault_around: 0,
             wp: false,
+            local: None,
         };
         // SAFETY: `uffd` is alive; the duplicate is owned only by the handler.
         let handler_uffd = unsafe { Uffd::from_raw_fd(libc::dup(uffd.as_raw_fd())) };
@@ -2887,6 +3281,7 @@ mod tests {
                     stats,
                     shutdown_rx,
                     drain_rx,
+                    None,
                     None,
                 )
             })
@@ -3200,11 +3595,12 @@ mod tests {
             page_size: ps,
             fault_around: 0,
             wp: false,
+            local: None,
         };
 
         let filter: Arc<BpfProgram> = Arc::new(Vec::new());
         let (precopy, (stop, warmer)) =
-            start_warmer(&ov_path, None, present, npages, ps, false, Arc::default(), Arc::clone(&filter)).unwrap();
+            start_warmer(&ov_path, None, present, npages, ps, false, None, Arc::default(), Arc::clone(&filter)).unwrap();
         // SAFETY: `uffd` is alive; the duplicate is owned only by the handler.
         let handler_uffd = unsafe { Uffd::from_raw_fd(libc::dup(uffd.as_raw_fd())) };
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
@@ -3222,6 +3618,7 @@ mod tests {
                 shutdown_rx,
                 drain_rx,
                 Some(precopy),
+                None,
             )
         });
 
@@ -3250,6 +3647,354 @@ mod tests {
         unsafe { libc::munmap(mem, total) };
     }
 
+    /// A chunk server on a temp socket, plus the local bits of a one-file restore
+    /// of `nchunks` chunks of `chunk` bytes with `missing` clear.
+    fn chunk_fixture(
+        dir: &Path,
+        chunk: u64,
+        nchunks: u64,
+        missing: &[u64],
+        soft: Duration,
+        hard: Duration,
+    ) -> (std::os::unix::net::UnixListener, ChunkClient, LocalChunks) {
+        let sock = dir.join("chunks.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let cs = ChunkServer {
+            socket_path: sock,
+            chunk_size: chunk,
+            soft_timeout: soft,
+            hard_timeout: hard,
+        };
+        let client = ChunkClient::connect(&cs).unwrap();
+        let bits = ChunkBits((0..nchunks.div_ceil(64)).map(|_| AtomicU64::new(u64::MAX)).collect());
+        for &i in missing {
+            bits.0[(i >> 6) as usize].fetch_and(!(1 << (i & 63)), Ordering::Relaxed);
+        }
+        let local = LocalChunks {
+            size: chunk,
+            layers: [Some(Arc::new(bits)), None],
+        };
+        (listener, client, local)
+    }
+
+    fn read_msg(s: &mut UnixStream) -> [u8; CHUNK_MSG_LEN] {
+        use std::io::Read;
+        let mut m = [0u8; CHUNK_MSG_LEN];
+        s.read_exact(&mut m).unwrap();
+        m
+    }
+
+    #[test]
+    fn local_sidecar_is_optional_sized_to_the_file_and_read_bit_per_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = dir.path().join("mem.diff");
+        let chunk = 2u64 << 20;
+        // 130 chunks: three words.
+        let size = (130 * chunk) as usize;
+        assert!(read_local_sidecar(&mem, size, chunk).unwrap().is_none());
+        std::fs::write(local_sidecar_path(&mem), [0u8; 16]).unwrap();
+        assert!(read_local_sidecar(&mem, size, chunk).is_err());
+        let mut words = [0u64; 3];
+        words[0] = 1 << 5;
+        words[2] = 1 << 1; // chunk 129
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(local_sidecar_path(&mem), bytes).unwrap();
+        let bits = read_local_sidecar(&mem, size, chunk).unwrap().unwrap();
+        assert!(bits.is_set(5) && bits.is_set(129));
+        assert!(!bits.is_set(0) && !bits.is_set(128));
+        assert!(bits.set(128) && bits.is_set(128));
+        assert!(!bits.set(500), "a chunk past the file is refused");
+    }
+
+    #[test]
+    fn missing_resolves_each_page_to_its_layers_chunk() {
+        let ps = 4096usize;
+        let dir = tempfile::tempdir().unwrap();
+        let ov = dir.path().join("mem.diff");
+        let base = dir.path().join("mem.base");
+        std::fs::write(&ov, vec![0u8; 8 * ps]).unwrap();
+        std::fs::write(&base, vec![0u8; 8 * ps]).unwrap();
+        // Chunks of 4 pages; page 1 is in the overlay, the rest come from the base.
+        let mut pm = PresenceBitmap::with_pages(8);
+        pm.set(1);
+        let bits = |clear: u64| Some(Arc::new(ChunkBits(vec![AtomicU64::new(!(1 << clear))])));
+        let backing = Backing {
+            overlay: mmap_snapshot(&ov).unwrap(),
+            base: Some(mmap_snapshot(&base).unwrap()),
+            present: Some(Arc::new(pm)),
+            page_size: ps,
+            fault_around: 0,
+            wp: false,
+            local: Some(LocalChunks {
+                size: 4 * ps as u64,
+                layers: [bits(0), bits(1)],
+            }),
+        };
+        let at = |pg: usize| backing.missing((pg * ps) as u64);
+        assert_eq!(at(1), Some((0, 0)), "overlay page, overlay chunk 0 missing");
+        assert_eq!(at(0), None, "base page, base chunk 0 local");
+        assert_eq!(at(5), Some((1, 1)), "base page, base chunk 1 missing");
+        let mut local = backing;
+        local.local = None;
+        assert_eq!(local.missing(5 * ps as u64), None, "no chunk server: all local");
+    }
+
+    #[test]
+    fn chunk_client_asks_once_then_urgently_then_gives_up_at_the_hard_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (soft, hard) = (Duration::from_secs(2), Duration::from_secs(30));
+        let (listener, mut client, _) = chunk_fixture(dir.path(), 4096, 8, &[3], soft, hard);
+        let (mut server, _) = listener.accept().unwrap();
+        let t0 = Instant::now();
+        let want = |k: ChunkKey| HashSet::from([k]);
+
+        client.sync(want((0, 3)), t0).unwrap();
+        assert_eq!(read_msg(&mut server), chunk_msg(CHUNK_FETCH, (0, 3), PRIORITY_FAULT));
+        client.sync(want((0, 3)), t0 + soft / 2).unwrap();
+        client.sync(want((0, 3)), t0 + soft).unwrap();
+        assert_eq!(read_msg(&mut server), chunk_msg(CHUNK_FETCH, (0, 3), PRIORITY_URGENT));
+        // Not asked twice in between: the next message is the second urgent ask.
+        client.sync(want((0, 3)), t0 + 2 * soft).unwrap();
+        assert_eq!(read_msg(&mut server), chunk_msg(CHUNK_FETCH, (0, 3), PRIORITY_URGENT));
+        assert_eq!(client.sync(want((0, 3)), t0 + hard), Err((0, 3)));
+        // A chunk no fault waits on any longer stops counting.
+        assert_eq!(client.sync(HashSet::new(), t0 + hard), Ok(()));
+        assert!(client.waiting.is_empty());
+    }
+
+    #[test]
+    fn chunk_client_reconnects_and_asks_again_after_the_server_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (soft, hard) = (Duration::from_secs(2), Duration::from_secs(30));
+        let (listener, mut client, local) = chunk_fixture(dir.path(), 4096, 8, &[3, 4], soft, hard);
+        let (server, _) = listener.accept().unwrap();
+        let t0 = Instant::now();
+        client.sync(HashSet::from([(0, 3)]), t0).unwrap();
+        drop(server);
+        client.receive(&local);
+        assert_eq!(client.fd(), -1, "a closed connection is dropped");
+        client.sync(HashSet::from([(0, 3)]), Instant::now() + RECONNECT_INTERVAL).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        assert_eq!(read_msg(&mut server), chunk_msg(CHUNK_FETCH, (0, 3), PRIORITY_FAULT));
+
+        // A ready chunk, asked for or not, turns local; a torn message waits for the rest.
+        let mut out = chunk_msg(CHUNK_READY, (0, 3), 0).to_vec();
+        out.extend_from_slice(&chunk_msg(CHUNK_READY, (0, 4), 0)[..5]);
+        server.write_all(&out).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        client.receive(&local);
+        let bits = local.layers[0].as_ref().unwrap();
+        assert!(bits.is_set(3) && !bits.is_set(4));
+        assert!(client.waiting.is_empty());
+        server.write_all(&chunk_msg(CHUNK_READY, (0, 4), 0)[5..]).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        client.receive(&local);
+        assert!(bits.is_set(4));
+    }
+
+    /// Guest memory of `npages` 4 KiB pages registered with a fresh uffd, or None
+    /// where userfaultfd is unavailable.
+    fn registered_guest(npages: usize) -> Option<(Uffd, *mut libc::c_void, Vec<GuestRegionUffdMapping>)> {
+        let ps = 4096usize;
+        let uffd = match UffdBuilder::new().close_on_exec(true).non_blocking(true).user_mode_only(true).create() {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("skipping: userfaultfd unavailable: {e:?}");
+                return None;
+            }
+        };
+        // SAFETY: standard anonymous mmap; checked against MAP_FAILED.
+        let mem = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                npages * ps,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mem, libc::MAP_FAILED);
+        uffd.register(mem, npages * ps).unwrap();
+        #[allow(deprecated)]
+        let mappings = vec![GuestRegionUffdMapping {
+            base_host_virt_addr: mem as u64,
+            size: npages * ps,
+            offset: 0,
+            page_size: ps,
+            page_size_kib: ps,
+        }];
+        Some((uffd, mem, mappings))
+    }
+
+    #[test]
+    fn a_fault_on_a_missing_chunk_waits_for_the_server_and_nothing_reads_it_before() {
+        use std::os::unix::fs::FileExt;
+        let ps = 4096usize;
+        let chunk = 4 * ps;
+        let npages = 16;
+        let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        let page = |pg: usize| vec![(pg % 251 + 1) as u8; ps];
+        // Chunk 1 (pages 4..8) is a hole until the server fills it.
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len((npages * ps) as u64).unwrap();
+        for pg in (0..npages).filter(|pg| !(4..8).contains(pg)) {
+            f.write_at(&page(pg), (pg * ps) as u64).unwrap();
+        }
+        let (soft, hard) = (Duration::from_secs(5), Duration::from_secs(30));
+        let (listener, client, local) = chunk_fixture(dir.path(), chunk as u64, 4, &[1], soft, hard);
+        let (mut server, _) = listener.accept().unwrap();
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: ps,
+            // A block spanning chunks 0 and 1: fault-around must stop at chunk 1.
+            fault_around: 2 * chunk,
+            wp: false,
+            local: Some(local),
+        };
+        // SAFETY: `uffd` is alive; the duplicate is owned only by the handler.
+        let handler_uffd = unsafe { Uffd::from_raw_fd(libc::dup(uffd.as_raw_fd())) };
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        let (_drain_tx, drain_rx) = mpsc::sync_channel(0);
+        let handler = thread::spawn(move || {
+            run(
+                handler_uffd,
+                mappings,
+                ps,
+                backing,
+                // Prefetch of a missing page is skipped, not copied from the hole.
+                vec![(6 * ps) as u64],
+                None,
+                Arc::new(Vec::new()),
+                Arc::new(Stats::default()),
+                shutdown_rx,
+                drain_rx,
+                None,
+                Some(client),
+            )
+        });
+        let read = move |pg: usize| {
+            // SAFETY: the page lies within the registered region; the handler serves it.
+            unsafe { ptr::read_volatile((mem as *const u8).add(pg * ps)) }
+        };
+        assert_eq!(read(0), 1);
+        thread::sleep(Duration::from_millis(100));
+        let resident = resident_pages(mem, npages);
+        assert!(resident[..4].iter().all(|&r| r), "fault-around fills local chunk 0");
+        assert!(!resident[4..8].contains(&true), "missing chunk 1 left alone");
+
+        let mem_addr = mem as usize;
+        let guest = thread::spawn(move || {
+            // SAFETY: as above.
+            unsafe { ptr::read_volatile((mem_addr as *const u8).add(5 * ps)) }
+        });
+        assert_eq!(read_msg(&mut server), chunk_msg(CHUNK_FETCH, (0, 1), PRIORITY_FAULT));
+        for pg in 4..8 {
+            f.write_at(&page(pg), (pg * ps) as u64).unwrap();
+        }
+        server.write_all(&chunk_msg(CHUNK_READY, (0, 1), 0)).unwrap();
+        assert_eq!(guest.join().unwrap(), page(5)[0]);
+        assert_eq!(read(7), page(7)[0]);
+
+        shutdown_tx.send(()).unwrap();
+        assert_eq!(handler.join().unwrap(), HandlerExit::Clean);
+        // SAFETY: unmap the region mapped above.
+        unsafe { libc::munmap(mem, npages * ps) };
+    }
+
+    #[test]
+    fn a_chunk_the_server_never_sends_is_asked_again_then_fails_the_handler() {
+        let ps = 4096usize;
+        let npages = 8;
+        let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        std::fs::write(&path, vec![7u8; npages * ps]).unwrap();
+        let (soft, hard) = (Duration::from_millis(100), Duration::from_millis(600));
+        let (listener, client, local) = chunk_fixture(dir.path(), 4 * ps as u64, 2, &[1], soft, hard);
+        let (mut server, _) = listener.accept().unwrap();
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: ps,
+            fault_around: 0,
+            wp: false,
+            local: Some(local),
+        };
+        // SAFETY: `uffd` is alive; the duplicate is owned only by the handler.
+        let handler_uffd = unsafe { Uffd::from_raw_fd(libc::dup(uffd.as_raw_fd())) };
+        let (_shutdown_tx, shutdown_rx) = mpsc::channel();
+        let (_drain_tx, drain_rx) = mpsc::sync_channel(0);
+        let handler = thread::spawn(move || {
+            run(
+                handler_uffd,
+                mappings,
+                ps,
+                backing,
+                Vec::new(),
+                None,
+                Arc::new(Vec::new()),
+                Arc::new(Stats::default()),
+                shutdown_rx,
+                drain_rx,
+                None,
+                Some(client),
+            )
+        });
+        let mem_addr = mem as usize;
+        let guest = thread::spawn(move || {
+            // SAFETY: the page lies within the registered region.
+            unsafe { ptr::read_volatile((mem_addr as *const u8).add(5 * ps)) }
+        });
+        assert_eq!(read_msg(&mut server), chunk_msg(CHUNK_FETCH, (0, 1), PRIORITY_FAULT));
+        assert_eq!(read_msg(&mut server), chunk_msg(CHUNK_FETCH, (0, 1), PRIORITY_URGENT));
+        let started = Instant::now();
+        assert_eq!(handler.join().unwrap(), HandlerExit::HydrateFailed);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Closing the uffd releases the stuck vCPU, as Firecracker's exit would.
+        drop(uffd);
+        guest.join().unwrap();
+        // SAFETY: unmap the region mapped above.
+        unsafe { libc::munmap(mem, npages * ps) };
+    }
+
+    #[test]
+    fn warm_leaves_chunks_not_yet_local_to_faults() {
+        let ps = 4096usize;
+        let npages = 12;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        std::fs::write(&path, vec![1u8; npages * ps]).unwrap();
+        let (_l, _c, local) = chunk_fixture(
+            dir.path(),
+            4 * ps as u64,
+            3,
+            &[1],
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        let source = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: ps,
+            fault_around: 0,
+            wp: false,
+            local: Some(local),
+        };
+        let (tx, rx) = mpsc::sync_channel(16);
+        let ready = EventFd::new(EFD_NONBLOCK).unwrap();
+        warm(&source, &[(0, npages * ps)], &tx, &ready, &AtomicBool::new(false), None);
+        drop(tx);
+        let got: Vec<(u64, usize)> = rx.iter().map(|(off, d)| (off, d.len())).collect();
+        assert_eq!(got, vec![(0, 4 * ps), (8 * ps as u64, 4 * ps)]);
+    }
+
     #[test]
     fn warm_hands_over_runs_in_chunks_and_stops_when_asked() {
         let ps = 4096usize;
@@ -3266,6 +4011,7 @@ mod tests {
             page_size: ps,
             fault_around: 0,
             wp: false,
+            local: None,
         };
         let ready = EventFd::new(EFD_NONBLOCK).unwrap();
         let stop = AtomicBool::new(false);
@@ -3307,7 +4053,7 @@ mod tests {
         let mut copy = PresenceBitmap::with_pages(2);
         copy.set(0);
         copy.set(1);
-        let err = start_warmer(&mem, None, Arc::new(copy), 2, 4096, false, Arc::default(), Arc::new(Vec::new()))
+        let err = start_warmer(&mem, None, Arc::new(copy), 2, 4096, false, None, Arc::default(), Arc::new(Vec::new()))
             .err()
             .expect("a two-page warm over a one-page file must not start");
         assert!(err.to_string().contains("shorter"), "{err}");
@@ -3378,6 +4124,7 @@ mod tests {
             page_size: hp,
             fault_around: 0,
             wp: false,
+            local: None,
         };
         let cold = AtomicU64::new(0);
         let (tx, rx) = mpsc::sync_channel(16);
@@ -3414,6 +4161,7 @@ mod tests {
             page_size: ps,
             fault_around: 0,
             wp: false,
+            local: None,
         };
         let (tx, rx) = mpsc::sync_channel(8);
         // One run across base, overlay and base again splits at each change of layer.

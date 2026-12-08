@@ -244,6 +244,23 @@ pub struct MemBackendConfig {
     /// guest's natural access pattern.
     #[serde(default)]
     pub record_to: Option<PathBuf>,
+    /// Serve guest memory while its files are still being filled: a page whose chunk
+    /// is not yet local waits for the chunk server to fetch it. Only meaningful for
+    /// `UffdInternal`; ignored otherwise.
+    #[serde(default)]
+    pub chunk_server: Option<ChunkServerConfig>,
+}
+
+/// Where a lazily filled `UffdInternal` restore asks for missing chunks. A memory file
+/// with a `<file>.local` side-car (one bit per chunk, set when local) is served only
+/// where its bit is set; one without is wholly local.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkServerConfig {
+    /// Unix stream socket of the chunk server.
+    pub socket_path: PathBuf,
+    /// Chunk size in bytes: a multiple of the guest page size.
+    pub chunk_size: u64,
 }
 
 /// The microVM state options.
@@ -261,4 +278,27 @@ pub enum VmState {
 pub struct Vm {
     /// The microVM state, which can be `paused` or `resumed`.
     pub state: VmState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_server_is_optional_and_strict() {
+        let parse = |extra: &str| {
+            serde_json::from_str::<MemBackendConfig>(&format!(
+                r#"{{"backend_path": "m", "backend_type": "UffdInternal"{extra}}}"#
+            ))
+        };
+        assert_eq!(parse("").unwrap().chunk_server, None);
+        let cs = parse(r#", "chunk_server": {"socket_path": "s", "chunk_size": 2097152}"#)
+            .unwrap()
+            .chunk_server
+            .unwrap();
+        assert_eq!(cs.socket_path, PathBuf::from("s"));
+        assert_eq!(cs.chunk_size, 2 << 20);
+        parse(r#", "chunk_server": {"socket_path": "s"}"#).unwrap_err();
+        parse(r#", "chunk_server": {"socket_path": "s", "chunk_size": 1, "x": 1}"#).unwrap_err();
+    }
 }
