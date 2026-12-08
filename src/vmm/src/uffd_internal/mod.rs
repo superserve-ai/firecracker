@@ -2429,11 +2429,27 @@ struct ChunkClient {
     waiting: HashMap<ChunkKey, Wait>,
 }
 
+/// `path` as a unix socket address and its length.
+fn sockaddr_un(path: &Path) -> std::io::Result<(libc::sockaddr_un, libc::socklen_t)> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: an all-zero sockaddr_un is valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+        *d = *s as libc::c_char;
+    }
+    let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
+    Ok((addr, len as libc::socklen_t))
+}
+
 /// Connects without blocking: a unix-socket connect either completes at once or
 /// fails, EAGAIN while the server's backlog is full, so a wedged server can never
 /// hold the handler thread. Only syscalls the VMM's filter allows.
 fn connect_nonblocking(path: &Path) -> std::io::Result<UnixStream> {
-    use std::os::unix::ffi::OsStrExt;
     // SAFETY: plain socket creation; the result is checked.
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -2446,21 +2462,9 @@ fn connect_nonblocking(path: &Path) -> std::io::Result<UnixStream> {
     if unsafe { libc::ioctl(fd, libc::FIONBIO, &mut on) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: an all-zero sockaddr_un is valid.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    let bytes = path.as_os_str().as_bytes();
-    if bytes.len() >= addr.sun_path.len() {
-        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
-    }
-    for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
-        *d = *s as libc::c_char;
-    }
-    let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
+    let (addr, len) = sockaddr_un(path)?;
     // SAFETY: `addr` is a valid sockaddr_un of at least `len` bytes.
-    let rc = unsafe {
-        libc::connect(fd, (&raw const addr).cast(), len as libc::socklen_t)
-    };
+    let rc = unsafe { libc::connect(fd, (&raw const addr).cast(), len) };
     if rc < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -3856,8 +3860,17 @@ mod tests {
     fn connecting_never_waits_on_a_server_that_does_not_accept() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("s");
-        // A listener that never accepts: its backlog fills, then connects fail at once.
-        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // A listener with a one-deep backlog that never accepts: once full,
+        // connects fail at once.
+        // SAFETY: socket, bind and listen on a fresh fd, each checked.
+        let listener = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0);
+            let (addr, len) = sockaddr_un(&sock).unwrap();
+            assert_eq!(libc::bind(fd, (&raw const addr).cast(), len), 0);
+            assert_eq!(libc::listen(fd, 1), 0);
+            std::os::fd::OwnedFd::from_raw_fd(fd)
+        };
         let started = Instant::now();
         let mut held = Vec::new();
         let err = loop {
@@ -3865,7 +3878,7 @@ mod tests {
                 Ok(s) => held.push(s),
                 Err(e) => break e,
             }
-            assert!(held.len() < 100_000, "backlog never filled");
+            assert!(held.len() < 64, "backlog never filled");
         };
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
         assert!(started.elapsed() < Duration::from_secs(5));
