@@ -2429,10 +2429,48 @@ struct ChunkClient {
     waiting: HashMap<ChunkKey, Wait>,
 }
 
+/// Connects without blocking: a unix-socket connect either completes at once or
+/// fails, EAGAIN while the server's backlog is full, so a wedged server can never
+/// hold the handler thread. Only syscalls the VMM's filter allows.
+fn connect_nonblocking(path: &Path) -> std::io::Result<UnixStream> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: plain socket creation; the result is checked.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just created and is owned by nothing else.
+    let sock = unsafe { UnixStream::from_raw_fd(fd) };
+    let mut on: libc::c_int = 1;
+    // SAFETY: FIONBIO reads one c_int from the pointer given.
+    if unsafe { libc::ioctl(fd, libc::FIONBIO, &mut on) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: an all-zero sockaddr_un is valid.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    for (d, s) in addr.sun_path.iter_mut().zip(bytes) {
+        *d = *s as libc::c_char;
+    }
+    let len = std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1;
+    // SAFETY: `addr` is a valid sockaddr_un of at least `len` bytes.
+    let rc = unsafe {
+        libc::connect(fd, (&raw const addr).cast(), len as libc::socklen_t)
+    };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(sock)
+}
+
 impl ChunkClient {
     fn connect(cs: &ChunkServer) -> std::io::Result<Self> {
         Ok(Self {
-            sock: Some(UnixStream::connect(&cs.socket_path)?),
+            sock: Some(connect_nonblocking(&cs.socket_path)?),
             path: cs.socket_path.clone(),
             connected_at: Instant::now(),
             rbuf: Vec::new(),
@@ -2474,7 +2512,7 @@ impl ChunkClient {
         }
         if self.sock.is_none() && now.duration_since(self.connected_at) >= RECONNECT_INTERVAL {
             self.connected_at = now;
-            match UnixStream::connect(&self.path) {
+            match connect_nonblocking(&self.path) {
                 Ok(s) => self.sock = Some(s),
                 Err(e) => log::debug!("uffd-internal: chunk server reconnect: {e}"),
             }
@@ -2521,24 +2559,29 @@ impl ChunkClient {
         Ok(())
     }
 
-    /// Reads every queued message and marks each ready chunk local.
+    /// Reads every queued message and marks each ready chunk local, those read
+    /// before the server went away included.
     fn receive(&mut self, local: &LocalChunks) {
         let mut buf = [0u8; 64 * CHUNK_MSG_LEN];
-        loop {
-            let Some(sock) = &self.sock else { return };
+        let mut lost = None;
+        while let Some(sock) = &self.sock {
             // SAFETY: `buf` is a live buffer of the length given.
             let n = unsafe {
                 libc::recv(sock.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
             };
             match n {
-                0 => return self.disconnect("closed by server"),
-                n if n > 0 => self.rbuf.extend_from_slice(&buf[..n as usize]),
+                0 => lost = Some("closed by server".to_string()),
+                n if n > 0 => {
+                    self.rbuf.extend_from_slice(&buf[..n as usize]);
+                    continue;
+                }
                 _ => match std::io::Error::last_os_error() {
-                    e if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    e if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     e if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    e => return self.disconnect(&e.to_string()),
+                    e => lost = Some(e.to_string()),
                 },
             }
+            break;
         }
         let whole = self.rbuf.len() - self.rbuf.len() % CHUNK_MSG_LEN;
         for m in self.rbuf[..whole].chunks_exact(CHUNK_MSG_LEN) {
@@ -2555,6 +2598,9 @@ impl ChunkClient {
             self.waiting.remove(&(layer, idx));
         }
         self.rbuf.drain(..whole);
+        if let Some(why) = lost {
+            self.disconnect(&why);
+        }
     }
 }
 
@@ -3790,6 +3836,41 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         client.receive(&local);
         assert!(bits.is_set(4));
+    }
+
+    #[test]
+    fn a_reply_sent_just_before_the_server_closes_still_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let (soft, hard) = (Duration::from_secs(2), Duration::from_secs(30));
+        let (listener, mut client, local) = chunk_fixture(dir.path(), 4096, 8, &[2], soft, hard);
+        let (mut server, _) = listener.accept().unwrap();
+        server.write_all(&chunk_msg(CHUNK_READY, (0, 2), 0)).unwrap();
+        drop(server);
+        thread::sleep(Duration::from_millis(50));
+        client.receive(&local);
+        assert!(local.layers[0].as_ref().unwrap().is_set(2));
+        assert_eq!(client.fd(), -1);
+    }
+
+    #[test]
+    fn connecting_never_waits_on_a_server_that_does_not_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("s");
+        // A listener that never accepts: its backlog fills, then connects fail at once.
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let started = Instant::now();
+        let mut held = Vec::new();
+        let err = loop {
+            match connect_nonblocking(&sock) {
+                Ok(s) => held.push(s),
+                Err(e) => break e,
+            }
+            assert!(held.len() < 100_000, "backlog never filled");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(listener);
+        assert!(connect_nonblocking(&dir.path().join("missing")).is_err());
     }
 
     /// Guest memory of `npages` 4 KiB pages registered with a fresh uffd, or None
