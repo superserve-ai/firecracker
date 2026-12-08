@@ -55,6 +55,8 @@ use vmm_sys_util::eventfd::EventFd;
 /// snapshot-skip-fsync: `CreateSnapshot` accepts `skip_fsync`, likewise.
 /// chunk-server: `LoadSnapshot` accepts `mem_backend.chunk_server`, likewise; a fetch
 /// that times out exits Firecracker with code 71.
+/// snapshot-compat-N: this build reads exactly the snapshots another build with the same N
+/// writes. Bump N on any change to what a snapshot contains or how it is read.
 pub(crate) const CAPABILITIES: &[&str] = &[
     "serial-console-cap",
     "clock-realtime-flag",
@@ -72,6 +74,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "sparse-full-snapshot",
     "snapshot-skip-fsync",
     "chunk-server",
+    "snapshot-compat-1",
 ];
 
 /// Structure associated with the API server implementation.
@@ -298,6 +301,17 @@ mod tests {
             }
         ]
     }"#;
+
+    #[test]
+    fn test_snapshot_compat_capability() {
+        let markers: Vec<u32> = CAPABILITIES
+            .iter()
+            .filter_map(|c| c.strip_prefix("snapshot-compat-"))
+            .map(|n| n.parse().expect("snapshot-compat marker must be an integer"))
+            .collect();
+        assert_eq!(markers.len(), 1);
+        assert!(markers[0] > 0);
+    }
 
     #[test]
     fn test_serve_vmm_action_request() {
