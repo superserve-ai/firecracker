@@ -5,9 +5,13 @@
 import json
 import os
 import platform
+import signal
 from pathlib import Path
 
+import pytest
+
 from framework import utils
+from host_tools.cargo_build import gcc_compile
 
 ARCH = platform.machine()
 
@@ -40,6 +44,134 @@ def _get_basic_syscall_list():
         sys_list += ["ppoll"]
 
     return sys_list
+
+
+@pytest.mark.skipif(ARCH != "x86_64", reason="Checks the x86_64 VMM ioctl policy")
+def test_vmm_uffd_ioctl_requests_match_linux_headers(tmp_path):
+    """Match the VMM's UFFD request arguments to the Linux UAPI."""
+    source = tmp_path / "uffd_ioctl_requests.c"
+    binary = tmp_path / "uffd_ioctl_requests"
+    source.write_text(
+        """
+#include <sys/ioctl.h>
+#include <linux/userfaultfd.h>
+#include <stdio.h>
+
+int main(void) {
+    printf("%lu %lu\\n", (unsigned long)UFFDIO_COPY,
+           (unsigned long)UFFDIO_UNREGISTER);
+    return 0;
+}
+""",
+        encoding="ascii",
+    )
+    gcc_compile(source, binary)
+    values = utils.check_output([str(binary)], shell=False).stdout.split()
+    assert len(values) == 2
+    requests = dict(zip(("UFFDIO_COPY", "UFFDIO_UNREGISTER"), map(int, values)))
+    policy_path = (
+        Path(__file__).resolve().parents[3]
+        / "resources/seccomp/x86_64-unknown-linux-musl.json"
+    )
+    policy = json.loads(policy_path.read_text(encoding="ascii"))
+    for name, request in requests.items():
+        rules = [
+            rule
+            for rule in policy["vmm"]["filter"]
+            if rule["syscall"] == "ioctl"
+            and any(arg.get("comment") == name for arg in rule.get("args", []))
+        ]
+        assert len(rules) == 1, f"Expected one VMM rule for {name}"
+        assert rules[0]["args"] == [
+            {"index": 1, "type": "dword", "op": "eq", "val": request, "comment": name}
+        ]
+
+
+@pytest.mark.skipif(ARCH != "x86_64", reason="Checks the x86_64 VMM openat policy")
+def test_vmm_openat_readonly_cloexec(tmp_path, seccompiler):
+    """Allow the measured libc read, without permitting writes or other dirfds."""
+    source = tmp_path / "openat_policy.c"
+    binary = tmp_path / "openat_policy"
+    source.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc == 1) {
+        printf("%u %u\n", (uint32_t)AT_FDCWD, O_RDONLY | O_CLOEXEC);
+        return 0;
+    }
+    if (argc != 3) return 1;
+    int mode = atoi(argv[2]);
+    int dirfd = mode == 1 ? 0 : AT_FDCWD;
+    int flags = O_RDONLY | O_CLOEXEC;
+    if (mode == 2) flags = O_WRONLY | O_CLOEXEC;
+    if (mode == 3) flags |= O_CREAT;
+    if (mode == 4) flags = O_RDONLY;
+    if (mode == 5) flags |= O_DIRECTORY;
+    int input = open(argv[1], O_RDONLY);
+    struct stat st;
+    if (input < 0 || fstat(input, &st) || st.st_size <= 0 ||
+        st.st_size % sizeof(struct sock_filter) != 0 ||
+        st.st_size / sizeof(struct sock_filter) > UINT16_MAX) return 2;
+    struct sock_filter *instructions = malloc(st.st_size);
+    if (!instructions || read(input, instructions, st.st_size) != st.st_size ||
+        close(input)) return 3;
+    struct sock_fprog program = {
+        .len = st.st_size / sizeof(struct sock_filter), .filter = instructions
+    };
+    struct rlimit no_core = {0, 0};
+    if (setrlimit(RLIMIT_CORE, &no_core) || prctl(PR_SET_DUMPABLE, 0) ||
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program)) {
+        perror("install VMM filter");
+        return 4;
+    }
+    // An absolute path would ignore dirfd in the kernel: the filter must deny it.
+    int fd = syscall(SYS_openat, dirfd, "/dev/null", flags, 0600);
+    if (fd >= 0) syscall(SYS_close, fd);
+    syscall(SYS_exit_group, fd < 0 ? 5 : 0);
+    __builtin_unreachable();
+}
+""",
+        encoding="ascii",
+    )
+    gcc_compile(source, binary)
+    header_values = list(
+        map(int, utils.check_output([str(binary)], shell=False).stdout.split())
+    )
+    policy_path = (
+        Path(__file__).resolve().parents[3]
+        / "resources/seccomp/x86_64-unknown-linux-musl.json"
+    )
+    policy = json.loads(policy_path.read_text(encoding="ascii"))
+    rules = [rule for rule in policy["vmm"]["filter"] if rule["syscall"] == "openat"]
+    assert len(rules) == 1
+    assert [
+        {key: arg[key] for key in ("index", "type", "op", "val")}
+        for arg in rules[0]["args"]
+    ] == [
+        {"index": 0, "type": "dword", "op": "eq", "val": header_values[0]},
+        {"index": 2, "type": "dword", "op": "eq", "val": header_values[1]},
+    ]
+    seccompiler.compile(policy, split_output=True)
+    bpf = tmp_path / "vmm.bpf"
+    outcome = utils.run_cmd([str(binary), str(bpf), "0"], shell=False)
+    assert outcome.returncode == 0, outcome
+    for mode in range(1, 6):
+        outcome = utils.run_cmd([str(binary), str(bpf), str(mode)], shell=False)
+        assert outcome.returncode == -signal.SIGSYS, f"Unexpected result for {mode}"
 
 
 def test_seccomp_ls(bin_seccomp_paths, seccompiler):
