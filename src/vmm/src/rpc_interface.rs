@@ -1324,6 +1324,7 @@ mod tests {
                     backend_path: PathBuf::new(),
                     access_log_path: None,
                     record_to: None,
+                    chunk_server: None,
                 },
                 track_dirty_pages: false,
                 resume_vm: false,

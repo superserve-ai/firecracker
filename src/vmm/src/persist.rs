@@ -1102,6 +1102,7 @@ pub fn restore_from_snapshot(
                 params.mem_backend.prefetch_resident,
                 params.mem_backend.transparent_huge_pages,
                 params.mem_backend.hole_huge_pages,
+                params.mem_backend.chunk_server.as_ref(),
                 mem_state,
                 plugged_page_mask(
                     &microvm_state,
@@ -1253,6 +1254,7 @@ fn guest_memory_from_uffd_internal(
     prefetch_resident: bool,
     transparent_huge_pages: bool,
     hole_huge_pages: bool,
+    chunk_server: Option<&crate::vmm_config::snapshot::ChunkServerConfig>,
     mem_state: &GuestMemoryState,
     plugged: Option<Vec<u64>>,
     track_dirty_pages: bool,
@@ -1279,6 +1281,11 @@ fn guest_memory_from_uffd_internal(
     );
     cfg.transparent_huge_pages = transparent_huge_pages;
     cfg.hole_huge_pages = hole_huge_pages;
+    cfg.chunk_server = chunk_server.map(|c| crate::uffd_internal::ChunkServer {
+        socket_path: c.socket_path.clone(),
+        chunk_size: c.chunk_size,
+        ..Default::default()
+    });
     let (guest_memory, uffd, handler) = crate::uffd_internal::setup(
         cfg,
         mem_state,
@@ -1297,7 +1304,8 @@ fn guest_memory_from_uffd_internal(
         | crate::uffd_internal::InternalUffdError::OpenRecorder(e)
         | crate::uffd_internal::InternalUffdError::DupFd(e)
         | crate::uffd_internal::InternalUffdError::SpawnThread(e)
-        | crate::uffd_internal::InternalUffdError::LayeredSetup(e) => {
+        | crate::uffd_internal::InternalUffdError::LayeredSetup(e)
+        | crate::uffd_internal::InternalUffdError::ChunkServer(e) => {
             GuestMemoryFromUffdError::InternalHandler(e)
         }
         crate::uffd_internal::InternalUffdError::LayeredInvalid(s) => {
@@ -1306,7 +1314,8 @@ fn guest_memory_from_uffd_internal(
             // Full restore rather than retry the layered path.
             GuestMemoryFromUffdError::LayeredInvalid(s)
         }
-        e @ crate::uffd_internal::InternalUffdError::FaultAroundInvalid(_) => {
+        e @ (crate::uffd_internal::InternalUffdError::FaultAroundInvalid(_)
+        | crate::uffd_internal::InternalUffdError::ChunkSizeInvalid(_)) => {
             GuestMemoryFromUffdError::InternalHandler(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 e.to_string(),

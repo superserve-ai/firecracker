@@ -1555,6 +1555,30 @@ definitions:
           Firecracker instead of leaving the guest to freeze on its next page
           fault. Only meaningful when backend_type is UffdInternal; ignored
           otherwise.
+      chunk_server:
+        $ref: "#/definitions/ChunkServer"
+
+  ChunkServer:
+    type: object
+    description: Serves guest memory while its files are still being filled. A memory
+      file with a <file>.local side-car (little-endian u64 words, one bit per chunk,
+      set when the chunk is local) is served only where its bit is set; a fault
+      elsewhere waits while the handler asks the server for the chunk over the socket,
+      which answers once the chunk is local. A chunk not answered within 30 s exits
+      Firecracker with code 71 when abort_on_handler_death is set. Only meaningful
+      when backend_type is UffdInternal. Support is advertised by the chunk-server
+      capability in `firecracker --version`.
+    required:
+      - socket_path
+      - chunk_size
+    properties:
+      socket_path:
+        type: string
+        description: Unix stream socket the chunk server listens on.
+      chunk_size:
+        type: integer
+        format: int64
+        description: Chunk size in bytes, a multiple of the guest page size.
 
   Metrics:
     type: object

@@ -53,6 +53,8 @@ use vmm_sys_util::eventfd::EventFd;
 /// sparse-full-snapshot: `CreateSnapshot` accepts the `SparseFull` snapshot type.
 /// hole-huge-pages: `LoadSnapshot` accepts `mem_backend.hole_huge_pages`, likewise.
 /// snapshot-skip-fsync: `CreateSnapshot` accepts `skip_fsync`, likewise.
+/// chunk-server: `LoadSnapshot` accepts `mem_backend.chunk_server`, likewise; a fetch
+/// that times out exits Firecracker with code 71.
 /// snapshot-compat-N: this build reads exactly the snapshots another build with the same N
 /// writes. Bump N on any change to what a snapshot contains or how it is read.
 pub(crate) const CAPABILITIES: &[&str] = &[
@@ -71,6 +73,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "balloon-free-page-snapshot",
     "sparse-full-snapshot",
     "snapshot-skip-fsync",
+    "chunk-server",
     "snapshot-compat-1",
 ];
 
