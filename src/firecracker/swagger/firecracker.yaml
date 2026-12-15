@@ -2041,6 +2041,74 @@ definitions:
         format: int64
         description: Pages a resident pre-copy left to the guest's faults because
           their file pages were not in the page cache.
+      fault_us:
+        type: array
+        items:
+          type: integer
+          format: int64
+        description: Page-fault services by time taken, 12 buckets. The first counts
+          those under 4 microseconds, each later one twice the span of the one before,
+          and the last 4096 microseconds and up.
+      faults_cold:
+        type: integer
+        format: int64
+        description: Of the faults sampled for residency, those whose source was not
+          wholly in the page cache when the handler took them up. One fault in 16 is
+          sampled.
+      cold_ns:
+        type: integer
+        format: int64
+        description: Nanoseconds spent serving the cold faults.
+      cold_us:
+        type: array
+        items:
+          type: integer
+          format: int64
+        description: The cold faults by time taken, bucketed as fault_us.
+      faults_hot:
+        type: integer
+        format: int64
+        description: Of the faults sampled for residency, those whose source was in
+          the page cache.
+      hot_ns:
+        type: integer
+        format: int64
+        description: Nanoseconds spent serving the hot faults.
+      hot_us:
+        type: array
+        items:
+          type: integer
+          format: int64
+        description: The hot faults by time taken, bucketed as fault_us.
+      prefetch_ns:
+        type: integer
+        format: int64
+        description: Nanoseconds the handler spent on access-log prefetch, which a
+          fault arriving meanwhile waits behind.
+      precopy_ns:
+        type: integer
+        format: int64
+        description: Nanoseconds the handler spent installing pre-copied chunks.
+      poll_wakes:
+        type: integer
+        format: int64
+        description: Handler wake-ups that read at least one event.
+      events_per_wake:
+        type: array
+        items:
+          type: integer
+          format: int64
+        description: Those wake-ups by events read, 8 buckets. Bucket i counts up to
+          2^i events, the last the rest.
+      events_per_wake_max:
+        type: integer
+        format: int64
+        description: Most events read in one wake-up.
+      faults_unregistered:
+        type: integer
+        format: int64
+        description: Faults whose range a remove event unregistered before they were
+          served; the unregister woke them, so they needed no copy.
 
   MemoryHotplugStatus:
     type: object
