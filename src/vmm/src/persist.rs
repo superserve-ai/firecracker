@@ -275,6 +275,23 @@ pub fn create_snapshot(
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
 ) -> Result<(), CreateSnapshotError> {
+    let saved = save_snapshot(vmm, vm_info, params);
+    if saved.is_err() {
+        // A Diff reads only the dirty pages of the balloon's pending discards, and a failed
+        // save may have spent the bits of pages rewritten since: the next dump must read them.
+        let mem = vmm.vm.guest_memory();
+        for (addr, len) in mem.discarded_ranges(SnapshotType::Diff) {
+            mem.mark_dirty(GuestAddress(addr), u64_to_usize(len));
+        }
+    }
+    saved
+}
+
+fn save_snapshot(
+    vmm: &mut Vmm,
+    vm_info: &VmInfo,
+    params: &CreateSnapshotParams,
+) -> Result<(), CreateSnapshotError> {
     let started = Instant::now();
     let mut phases = SnapshotPhases {
         skip_fsync: params.skip_fsync,
@@ -1490,6 +1507,80 @@ mod tests {
         let mut bad = params("unsynced", true);
         bad.snapshot_path = dir.as_path().join("missing/x.vmstate");
         snapshot(bad).0.unwrap_err();
+        vmm.lock().unwrap().stop(crate::FcExitCode::Ok);
+    }
+
+    #[test]
+    fn test_failed_save_keeps_discarded_pages_rewritten_since() {
+        use std::os::unix::fs::FileExt;
+        use std::time::Duration;
+
+        use crate::rpc_interface::{RuntimeApiController, VmmAction};
+        use crate::vmm_config::balloon::BalloonDeviceConfig;
+        use crate::vstate::memory::{Address, Bytes, GuestMemoryRegion};
+        use crate::vstate::vm::tests::FAIL_AFTER_DUMP;
+
+        let (vmm, _evmgr) =
+            crate::test_utils::create_vmm_with(None, true, true, false, false, |resources| {
+                resources
+                    .set_balloon_device(BalloonDeviceConfig {
+                        amount_mib: 0,
+                        deflate_on_oom: false,
+                        stats_polling_interval_s: 0,
+                        free_page_hinting: false,
+                        free_page_reporting: false,
+                    })
+                    .unwrap();
+            });
+        let mut controller = RuntimeApiController::new(vmm.clone());
+        std::thread::sleep(Duration::from_millis(200));
+        controller.handle_request(VmmAction::Pause).unwrap();
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let mem_file_path = dir.as_path().join("diff.mem");
+        let params = || CreateSnapshotParams {
+            snapshot_type: SnapshotType::Diff,
+            snapshot_path: dir.as_path().join("diff.vmstate"),
+            mem_file_path: mem_file_path.clone(),
+            block_delta_dir: None,
+            flatten: false,
+            expected_session_id: None,
+            expected_generation: None,
+            record_resident: false,
+            skip_fsync: true,
+        };
+
+        // A page 64 MiB into guest memory is given back, then written again.
+        let ps = crate::arch::host_page_size();
+        let offset = 64 << 20;
+        {
+            let vmm = vmm.lock().unwrap();
+            let mem = vmm.vm.guest_memory();
+            let addr = mem
+                .iter()
+                .next()
+                .unwrap()
+                .start_addr()
+                .unchecked_add(offset);
+            mem.discard_free_range(addr, ps).unwrap();
+            mem.write(&vec![2u8; ps], addr).unwrap();
+        }
+
+        // The dump spends the dirty bits, then the save fails; the retry merges into the same
+        // file and holes the page again, so it must still find the rewrite.
+        FAIL_AFTER_DUMP.set(true);
+        controller
+            .handle_request(VmmAction::CreateSnapshot(params()))
+            .unwrap_err();
+        controller
+            .handle_request(VmmAction::CreateSnapshot(params()))
+            .unwrap();
+
+        let mut back = vec![0u8; ps];
+        std::fs::File::open(&mem_file_path)
+            .unwrap()
+            .read_exact_at(&mut back, offset)
+            .unwrap();
+        assert_eq!(back, vec![2u8; ps]);
         vmm.lock().unwrap().stop(crate::FcExitCode::Ok);
     }
 
