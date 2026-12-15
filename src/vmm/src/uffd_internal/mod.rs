@@ -850,9 +850,10 @@ pub fn setup(
         None => None,
     };
 
-    // Recording keeps every fault on the handler thread, in the order the guest made it.
+    // A full trace keeps every fault on the handler thread, in the order the guest made it;
+    // recording only misses keeps the workers, which settle faults through the recorder.
     // An optimization only: if the workers can't start, faults are read inline.
-    let workers = if cfg.record_to.is_some() { 0 } else { cfg.fault_fetch_workers };
+    let workers = if cfg.records_full_trace() { 0 } else { cfg.fault_fetch_workers };
     let fetch = match workers {
         0 => None,
         n => match FetchPool::start(n, Arc::clone(&vmm_filter)) {
