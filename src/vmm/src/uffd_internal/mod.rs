@@ -288,7 +288,7 @@ pub struct StatsSnapshot {
     /// each later one twice the span of the one before, and the last 4096 µs and up.
     pub fault_us: [u64; FAULT_BUCKETS],
     /// Of the faults sampled for residency, those whose source was not wholly in the
-    /// page cache, so serving them read the disk.
+    /// page cache when the handler took them up.
     pub faults_cold: u64,
     /// Nanoseconds spent serving the cold faults.
     pub cold_ns: u64,
@@ -2243,12 +2243,12 @@ fn serve_timed(
     if file_offset(mappings, page_size, addr).is_some_and(|off| backing.missing(off).is_some()) {
         return ServeOutcome::Waiting;
     }
+    let started = Instant::now();
     let hot = match stats.residency_tick.fetch_add(1, Ordering::Relaxed) % RESIDENCY_SAMPLE {
         0 => fault_run(mappings, backing, page_size, addr)
             .and_then(|run| resident(run.src(backing, run.start), (run.end - run.start) as usize)),
         _ => None,
     };
-    let started = Instant::now();
     let outcome = match fault_around(uffd, mappings, backing, page_size, addr) {
         Some(extra) => {
             stats.fault_around_pages.fetch_add(extra, Ordering::Relaxed);

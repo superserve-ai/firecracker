@@ -2053,7 +2053,7 @@ definitions:
         type: integer
         format: int64
         description: Of the faults sampled for residency, those whose source was not
-          wholly in the page cache, so serving them read the disk. One fault in 16 is
+          wholly in the page cache when the handler took them up. One fault in 16 is
           sampled.
       cold_ns:
         type: integer
