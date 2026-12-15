@@ -228,6 +228,12 @@ pub struct MemBackendConfig {
     /// `UffdInternal`; ignored otherwise or when the side-car is missing or stale.
     #[serde(default)]
     pub prefetch_resident: bool,
+    /// Threads that read a cold page fault's source into the page cache in parallel, so
+    /// faults from several vCPUs wait on the disk together rather than in turn. 0 (the
+    /// default) reads on the handler thread; at most 64. Only meaningful for
+    /// `UffdInternal`; ignored otherwise and when recording.
+    #[serde(default)]
+    pub fault_fetch_workers: u32,
     /// Advise the host to back guest memory with transparent huge pages. Only memory
     /// the handler never serves benefits. Only meaningful for `UffdInternal`.
     #[serde(default)]

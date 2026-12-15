@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 use userfaultfd::{Error as UffdCrateError, Event, FeatureFlags, RegisterMode, Uffd, UffdBuilder};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 
+mod fetch;
+
+use self::fetch::{FetchPool, Fetcher, MAX_FETCH_WORKERS};
 use crate::persist::GuestRegionUffdMapping;
 use crate::seccomp::{BpfProgram, apply_filter};
 use crate::vmm_config::machine_config::HugePageConfig;
@@ -190,6 +193,12 @@ struct Stats {
     events_per_wake: Buckets<BATCH_BUCKETS>,
     events_per_wake_max: AtomicU64,
     faults_unregistered: AtomicU64,
+    fetches: AtomicU64,
+    faults_fetched: AtomicU64,
+    fetch_ns: AtomicU64,
+    fetch_us: Buckets<FAULT_BUCKETS>,
+    fetch_full: AtomicU64,
+    fetch_expired: AtomicU64,
 }
 
 /// Fault service-time buckets: the first holds times under 4 µs, each later one twice
@@ -198,7 +207,8 @@ const FAULT_BUCKETS: usize = 12;
 /// Events read per poll wake-up: bucket i holds counts up to 2^i, the last the rest.
 const BATCH_BUCKETS: usize = 8;
 /// One fault in this many has its source's residency read, splitting cold faults from
-/// hot ones at the cost of a `mincore` on that fault alone.
+/// hot ones at the cost of a `mincore` on that fault alone; with fault fetch on, every
+/// fault's is read, as routing needs it.
 const RESIDENCY_SAMPLE: u64 = 16;
 
 /// A histogram of relaxed counters.
@@ -288,7 +298,8 @@ pub struct StatsSnapshot {
     /// each later one twice the span of the one before, and the last 4096 µs and up.
     pub fault_us: [u64; FAULT_BUCKETS],
     /// Of the faults sampled for residency, those whose source was not wholly in the
-    /// page cache when the handler took them up.
+    /// page cache when the handler took them up. With fault fetch on, every fault is
+    /// sampled, and the cold ones that waited on a fetch count in `faults_fetched`.
     pub faults_cold: u64,
     /// Nanoseconds spent serving the cold faults.
     pub cold_ns: u64,
@@ -314,6 +325,18 @@ pub struct StatsSnapshot {
     /// Faults whose range a REMOVE unregistered before they were served: the
     /// unregister woke them, so they need no copy.
     pub faults_unregistered: u64,
+    /// Cold runs fault-fetch workers read into the page cache for the handler.
+    pub fetches: u64,
+    /// Faults that waited on a fetch, those sharing another fault's included.
+    pub faults_fetched: u64,
+    /// Nanoseconds from queueing each fetch to its landing, summed over fetches.
+    pub fetch_ns: u64,
+    /// The fetches by time to land, bucketed as `fault_us`.
+    pub fetch_us: [u64; FAULT_BUCKETS],
+    /// Cold faults served inline because the fetch limit was reached.
+    pub fetch_full: u64,
+    /// Faults served inline because their fetch had not landed by the deadline.
+    pub fetch_expired: u64,
 }
 
 impl Stats {
@@ -344,6 +367,12 @@ impl Stats {
             events_per_wake: self.events_per_wake.snapshot(),
             events_per_wake_max: self.events_per_wake_max.load(Ordering::Relaxed),
             faults_unregistered: self.faults_unregistered.load(Ordering::Relaxed),
+            fetches: self.fetches.load(Ordering::Relaxed),
+            faults_fetched: self.faults_fetched.load(Ordering::Relaxed),
+            fetch_ns: self.fetch_ns.load(Ordering::Relaxed),
+            fetch_us: self.fetch_us.snapshot(),
+            fetch_full: self.fetch_full.load(Ordering::Relaxed),
+            fetch_expired: self.fetch_expired.load(Ordering::Relaxed),
         }
     }
 
@@ -412,6 +441,9 @@ pub struct Config {
     pub hole_huge_pages: bool,
     /// Serve the memory files while they are still being filled; see [`ChunkServer`].
     pub chunk_server: Option<ChunkServer>,
+    /// Threads that read a cold fault's source into the page cache, so its copy
+    /// on the handler thread does not wait on the disk; 0 reads inline. See `fetch`.
+    pub fault_fetch_workers: u32,
 }
 
 impl Config {
@@ -544,6 +576,8 @@ pub enum InternalUffdError {
     FaultAroundInvalid(u32),
     /// Invalid chunk_size {0}: must be a non-zero multiple of the page size
     ChunkSizeInvalid(u64),
+    /// Invalid fault_fetch_workers {0}: must be at most 64
+    FetchWorkersInvalid(u32),
     /// Failed to set up the chunk server: {0}
     ChunkServer(std::io::Error),
 }
@@ -565,6 +599,9 @@ pub fn setup(
     let kib = cfg.fault_around_kib;
     if kib != 0 && !(kib.is_power_of_two() && (8..=2048).contains(&kib)) {
         return Err(InternalUffdError::FaultAroundInvalid(kib));
+    }
+    if cfg.fault_fetch_workers > MAX_FETCH_WORKERS {
+        return Err(InternalUffdError::FetchWorkersInvalid(cfg.fault_fetch_workers));
     }
     let guest_memory = memory::anonymous(mem_state.regions(), track_dirty_pages, huge_pages)?;
     if cfg.transparent_huge_pages && !huge_pages.is_hugetlbfs() {
@@ -813,6 +850,24 @@ pub fn setup(
         None => None,
     };
 
+    // A full trace keeps every fault on the handler thread, in the order the guest made it;
+    // recording only misses keeps the workers, which settle faults through the recorder.
+    // An optimization only: if the workers can't start, faults are read inline.
+    let workers = if cfg.records_full_trace() { 0 } else { cfg.fault_fetch_workers };
+    let fetch = match workers {
+        0 => None,
+        n => match FetchPool::start(n, Arc::clone(&vmm_filter)) {
+            Ok(pool) => {
+                log::info!("uffd-internal: {n} fault fetch workers");
+                Some(Fetcher::new(pool, n))
+            }
+            Err(e) => {
+                log::warn!("uffd-fetch: not started: {e}");
+                None
+            }
+        },
+    };
+
     // Duplicate the fd so the handler thread holds an independent owner. The kernel
     // UFFD registration stays alive until every refcount on the fd is closed.
     // SAFETY: `uffd` is alive for the duration of this call and exposes a valid open fd.
@@ -846,6 +901,7 @@ pub fn setup(
                     drain_rx,
                     precopy,
                     client,
+                    fetch,
                 )
             }))
             .unwrap_or_else(|_| {
@@ -1932,7 +1988,11 @@ fn run(
     drain_rx: mpsc::Receiver<mpsc::SyncSender<()>>,
     mut precopy: Option<Precopy>,
     mut client: Option<ChunkClient>,
+    fetch: Option<Fetcher>,
 ) -> HandlerExit {
+    // A local, so the workers are joined before `backing`, whose mappings they read,
+    // is unmapped: locals drop before parameters.
+    let mut fetcher = fetch;
     // Apply the same seccomp filter as the VMM thread before serving any events.
     if let Err(e) = apply_filter(vmm_filter.as_slice()) {
         log::error!("uffd-internal: failed to apply seccomp filter, exiting: {e:?}");
@@ -1964,6 +2024,7 @@ fn run(
                 &mut deferred,
                 recorder.as_mut(),
                 &stats,
+                fetcher.as_mut(),
             );
             return HandlerExit::Clean;
         }
@@ -1977,6 +2038,7 @@ fn run(
                 &mut deferred,
                 recorder.as_mut(),
                 &stats,
+                fetcher.as_mut(),
             );
             let _ = ack.send(());
         }
@@ -1984,12 +2046,14 @@ fn run(
         // While prefetch entries or pre-copy chunks remain, poll non-blocking so the
         // loop can advance them when the kernel queue is empty. Incoming faults always
         // preempt both because each iteration re-enters `poll`. The warmer's signal
-        // wakes the loop when its next chunk is ready.
-        let poll_timeout = if prefetch_cursor < prefetch_offsets.len() || precopy_queued {
-            0
-        } else {
-            POLL_TIMEOUT_MS
-        };
+        // wakes the loop when its next chunk is ready, as the fetch workers' does when
+        // a fetch lands; the timeout also wakes it for the next fetch deadline.
+        let prefetch_ready = prefetch_cursor < prefetch_offsets.len()
+            && fetcher.as_ref().is_none_or(Fetcher::can_prefetch);
+        let mut poll_timeout = if prefetch_ready || precopy_queued { 0 } else { POLL_TIMEOUT_MS };
+        if let Some(d) = fetcher.as_ref().and_then(|f| f.next_expiry(Instant::now())) {
+            poll_timeout = poll_timeout.min(i32::try_from(d.as_millis()).unwrap_or(i32::MAX).saturating_add(1));
+        }
 
         // Ask for the chunks deferred faults wait on, before sleeping on the answer.
         if let Some(c) = client.as_mut() {
@@ -2014,7 +2078,12 @@ fn run(
             events: libc::POLLIN,
             revents: 0,
         };
-        let mut pfds = [pollfd, precopy_pollfd, chunk_pollfd];
+        let fetch_pollfd = libc::pollfd {
+            fd: fetcher.as_ref().map_or(-1, |f| f.pool.ready.as_raw_fd()),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut pfds = [pollfd, precopy_pollfd, chunk_pollfd, fetch_pollfd];
         // SAFETY: pfds is an array on this stack frame; poll ignores a negative fd.
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, poll_timeout) };
         if n < 0 {
@@ -2039,7 +2108,21 @@ fn run(
             &mut deferred,
             recorder.as_mut(),
             &stats,
+            fetcher.as_mut(),
         );
+        if let Some(f) = fetcher.as_mut() {
+            serve_landed(
+                &uffd,
+                &mappings,
+                &backing,
+                page_size,
+                f,
+                pfds[3].revents != 0,
+                &mut deferred,
+                recorder.as_mut(),
+                &stats,
+            );
+        }
 
         if pfds[0].revents == 0 {
             if let Some(p) = precopy.as_mut() {
@@ -2060,16 +2143,30 @@ fn run(
             }
             if prefetch_cursor < prefetch_offsets.len() {
                 let started = Instant::now();
-                prefetch_one(
-                    &uffd,
-                    &mappings,
-                    &backing,
-                    page_size,
-                    prefetch_offsets[prefetch_cursor],
-                    &stats,
-                );
+                match fetcher.as_mut() {
+                    // The workers read ahead; each page is copied once it lands.
+                    Some(f) => {
+                        while prefetch_cursor < prefetch_offsets.len() && f.can_prefetch() {
+                            let off = prefetch_offsets[prefetch_cursor];
+                            if let Some(src) = prefetch_source(&mappings, &backing, page_size, off) {
+                                f.prefetch(off, src, page_size);
+                            }
+                            prefetch_cursor += 1;
+                        }
+                    }
+                    None => {
+                        prefetch_one(
+                            &uffd,
+                            &mappings,
+                            &backing,
+                            page_size,
+                            prefetch_offsets[prefetch_cursor],
+                            &stats,
+                        );
+                        prefetch_cursor += 1;
+                    }
+                }
                 stats.prefetch_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
-                prefetch_cursor += 1;
             }
             continue;
         }
@@ -2088,6 +2185,7 @@ fn run(
                         recorder.as_mut(),
                         &mut deferred,
                         &stats,
+                        fetcher.as_mut(),
                     )
                 }
                 Ok(None) => break,
@@ -2122,35 +2220,91 @@ fn retry_deferred(
     deferred: &mut Vec<u64>,
     mut recorder: Option<&mut Recorder>,
     stats: &Stats,
+    mut fetch: Option<&mut Fetcher>,
 ) {
     if deferred.is_empty() {
         return;
     }
-    let mut still_deferred = Vec::with_capacity(deferred.len());
-    for addr in deferred.drain(..) {
-        match serve_timed(uffd, mappings, backing, page_size, addr, stats) {
-            ServeOutcome::Served => {
-                stats.faults_served.fetch_add(1, Ordering::Relaxed);
-                record_fault(recorder.as_deref_mut(), mappings, page_size, addr, stats);
-            }
-            ServeOutcome::Deferred => {
-                stats.faults_deferred.fetch_add(1, Ordering::Relaxed);
-                still_deferred.push(addr);
-            }
-            ServeOutcome::Waiting => still_deferred.push(addr),
-            ServeOutcome::Unregistered => {
-                stats.faults_unregistered.fetch_add(1, Ordering::Relaxed);
-            }
-            ServeOutcome::FailedTransient => {
-                stats.faults_failed_transient.fetch_add(1, Ordering::Relaxed);
-            }
+    for addr in std::mem::take(deferred) {
+        let outcome = serve_timed(uffd, mappings, backing, page_size, addr, stats, fetch.as_deref_mut());
+        settle(outcome, addr, deferred, recorder.as_deref_mut(), mappings, page_size, stats);
+    }
+}
+
+/// Counts a fault's outcome, records a served one, and keeps one that must wait in
+/// `deferred` for a retry. A fault waiting on a fetch is held by the fetcher.
+fn settle(
+    outcome: ServeOutcome,
+    addr: u64,
+    deferred: &mut Vec<u64>,
+    recorder: Option<&mut Recorder>,
+    mappings: &[GuestRegionUffdMapping],
+    page_size: usize,
+    stats: &Stats,
+) {
+    match outcome {
+        ServeOutcome::Served => {
+            stats.faults_served.fetch_add(1, Ordering::Relaxed);
+            record_fault(recorder, mappings, page_size, addr, stats);
+        }
+        ServeOutcome::Deferred => {
+            stats.faults_deferred.fetch_add(1, Ordering::Relaxed);
+            deferred.push(addr);
+        }
+        ServeOutcome::Waiting => deferred.push(addr),
+        ServeOutcome::Fetching => {}
+        ServeOutcome::Unregistered => {
+            stats.faults_unregistered.fetch_add(1, Ordering::Relaxed);
+        }
+        ServeOutcome::FailedTransient => {
+            stats.faults_failed_transient.fetch_add(1, Ordering::Relaxed);
         }
     }
-    *deferred = still_deferred;
+}
+
+/// Serves the faults whose fetches landed (when `landed`, the workers' signal) or ran
+/// past the deadline, inline now that their sources are cached, and copies the
+/// access-log pages fetched.
+#[allow(clippy::too_many_arguments)]
+fn serve_landed(
+    uffd: &Uffd,
+    mappings: &[GuestRegionUffdMapping],
+    backing: &Backing,
+    page_size: usize,
+    fetcher: &mut Fetcher,
+    landed: bool,
+    deferred: &mut Vec<u64>,
+    mut recorder: Option<&mut Recorder>,
+    stats: &Stats,
+) {
+    let (faults, prefetched) = if landed { fetcher.landed() } else { Default::default() };
+    let expired = fetcher.expired(Instant::now());
+    stats.fetch_expired.fetch_add(expired.len() as u64, Ordering::Relaxed);
+    let waiters = faults
+        .into_iter()
+        .flat_map(|(waiters, queued)| {
+            let ns = elapsed_ns(queued);
+            stats.fetch_ns.fetch_add(ns, Ordering::Relaxed);
+            stats.fetch_us.add(fault_bucket(ns));
+            waiters
+        })
+        .chain(expired);
+    for addr in waiters {
+        let outcome = serve_timed(uffd, mappings, backing, page_size, addr, stats, None);
+        settle(outcome, addr, deferred, recorder.as_deref_mut(), mappings, page_size, stats);
+    }
+    let started = Instant::now();
+    for &off in &prefetched {
+        prefetch_one(uffd, mappings, backing, page_size, off, stats);
+    }
+    if !prefetched.is_empty() {
+        stats.prefetch_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
+    }
 }
 
 /// Drain every UFFD event the kernel currently has queued, retrying any deferred
 /// entries until both the queue is empty and the deferred list has stopped shrinking.
+/// Faults waiting on fetches, and those that arrive meanwhile, are served inline.
 ///
 /// **Pre-condition: the caller must pause guest vCPUs before invoking this.** Without
 /// that invariant a guest that keeps page-faulting will keep `read_event` returning new
@@ -2165,7 +2319,11 @@ fn drain_to_completion(
     deferred: &mut Vec<u64>,
     mut recorder: Option<&mut Recorder>,
     stats: &Stats,
+    fetch: Option<&mut Fetcher>,
 ) {
+    if let Some(f) = fetch {
+        deferred.extend(f.take_waiting());
+    }
     loop {
         let prev_deferred = deferred.len();
         retry_deferred(
@@ -2176,6 +2334,7 @@ fn drain_to_completion(
             deferred,
             recorder.as_deref_mut(),
             stats,
+            None,
         );
 
         let mut got_new = false;
@@ -2189,6 +2348,7 @@ fn drain_to_completion(
                 recorder.as_deref_mut(),
                 deferred,
                 stats,
+                None,
             );
             got_new = true;
         }
@@ -2213,27 +2373,13 @@ fn handle_event(
     recorder: Option<&mut Recorder>,
     deferred: &mut Vec<u64>,
     stats: &Stats,
+    fetch: Option<&mut Fetcher>,
 ) {
     match ev {
         Event::Pagefault { addr, .. } => {
-            let addr_u64 = addr as u64;
-            match serve_timed(uffd, mappings, backing, page_size, addr_u64, stats) {
-                ServeOutcome::Served => {
-                    stats.faults_served.fetch_add(1, Ordering::Relaxed);
-                    record_fault(recorder, mappings, page_size, addr_u64, stats);
-                }
-                ServeOutcome::Deferred => {
-                    stats.faults_deferred.fetch_add(1, Ordering::Relaxed);
-                    deferred.push(addr_u64);
-                }
-                ServeOutcome::Waiting => deferred.push(addr_u64),
-                ServeOutcome::Unregistered => {
-                    stats.faults_unregistered.fetch_add(1, Ordering::Relaxed);
-                }
-                ServeOutcome::FailedTransient => {
-                    stats.faults_failed_transient.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            let addr = addr as u64;
+            let outcome = serve_timed(uffd, mappings, backing, page_size, addr, stats, fetch);
+            settle(outcome, addr, deferred, recorder, mappings, page_size, stats);
         }
         Event::Remove { start, end } => unregister_range(uffd, start, end, page_size),
         _ => {
@@ -2242,7 +2388,8 @@ fn handle_event(
     }
 }
 
-/// [`serve_pagefault`], charging its time to `fault_ns`.
+/// [`serve_pagefault`], charging its time to `fault_ns`. With `fetch`, a fault whose
+/// run is cold, or already being fetched, waits on a fetch instead.
 fn serve_timed(
     uffd: &Uffd,
     mappings: &[GuestRegionUffdMapping],
@@ -2250,16 +2397,35 @@ fn serve_timed(
     page_size: usize,
     addr: u64,
     stats: &Stats,
+    mut fetch: Option<&mut Fetcher>,
 ) -> ServeOutcome {
     if file_offset(mappings, page_size, addr).is_some_and(|off| backing.missing(off).is_some()) {
         return ServeOutcome::Waiting;
     }
     let started = Instant::now();
-    let hot = match stats.residency_tick.fetch_add(1, Ordering::Relaxed) % RESIDENCY_SAMPLE {
-        0 => fault_run(mappings, backing, page_size, addr)
-            .and_then(|run| resident(run.src(backing, run.start), (run.end - run.start) as usize)),
-        _ => None,
-    };
+    let sampled = stats.residency_tick.fetch_add(1, Ordering::Relaxed) % RESIDENCY_SAMPLE == 0;
+    let mut hot = None;
+    if let Some(run) = (sampled || fetch.is_some())
+        .then(|| fault_run(mappings, backing, page_size, addr))
+        .flatten()
+    {
+        if let Some(f) = fetch.as_deref_mut() {
+            if f.join(run.start, addr) {
+                stats.faults_fetched.fetch_add(1, Ordering::Relaxed);
+                return ServeOutcome::Fetching;
+            }
+        }
+        let (src, len) = (run.src(backing, run.start), (run.end - run.start) as usize);
+        hot = resident(src, len);
+        if let (Some(f), Some(false)) = (fetch, hot) {
+            if f.fetch(run.start, src, len, addr) {
+                stats.fetches.fetch_add(1, Ordering::Relaxed);
+                stats.faults_fetched.fetch_add(1, Ordering::Relaxed);
+                return ServeOutcome::Fetching;
+            }
+            stats.fetch_full.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let outcome = match fault_around(uffd, mappings, backing, page_size, addr) {
         Some(extra) => {
             stats.fault_around_pages.fetch_add(extra, Ordering::Relaxed);
@@ -2290,6 +2456,21 @@ fn record_fault(
             stats.recorded_offsets.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Source of the access-log page at file offset `offset`, or None when it lies
+/// outside guest memory or its chunk is not local yet.
+fn prefetch_source(
+    mappings: &[GuestRegionUffdMapping],
+    backing: &Backing,
+    page_size: usize,
+    offset: u64,
+) -> Option<*const u8> {
+    mappings
+        .iter()
+        .find(|r| offset >= r.offset && offset < r.offset + r.size as u64)?;
+    let off = offset & !(page_size as u64 - 1);
+    backing.missing(off).is_none().then(|| backing.src_ptr(off))
 }
 
 /// Replay one entry of the recorded access trace. Outcomes are counted on `stats` so
@@ -2360,6 +2541,8 @@ enum ServeOutcome {
     /// The page's range is no longer registered: a REMOVE unregistered it, which woke
     /// the fault.
     Unregistered,
+    /// The page's source is being read into the page cache; served when it lands.
+    Fetching,
 }
 
 fn serve_pagefault(
@@ -2933,6 +3116,7 @@ pub fn config_from_paths(
         transparent_huge_pages: false,
         hole_huge_pages: false,
         chunk_server: None,
+        fault_fetch_workers: 0,
     }
 }
 
@@ -3544,6 +3728,7 @@ mod tests {
                     drain_rx,
                     None,
                     None,
+                    None,
                 )
             })
         };
@@ -3880,6 +4065,7 @@ mod tests {
                 drain_rx,
                 Some(precopy),
                 None,
+                None,
             )
         });
 
@@ -4101,7 +4287,13 @@ mod tests {
     /// where userfaultfd is unavailable.
     fn registered_guest(npages: usize) -> Option<(Uffd, *mut libc::c_void, Vec<GuestRegionUffdMapping>)> {
         let ps = 4096usize;
-        let uffd = match UffdBuilder::new().close_on_exec(true).non_blocking(true).user_mode_only(true).create() {
+        let uffd = match UffdBuilder::new()
+            .close_on_exec(true)
+            .non_blocking(true)
+            .user_mode_only(true)
+            .require_features(FeatureFlags::EVENT_REMOVE)
+            .create()
+        {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("skipping: userfaultfd unavailable: {e:?}");
@@ -4180,6 +4372,7 @@ mod tests {
                 drain_rx,
                 None,
                 Some(client),
+                None,
             )
         });
         let read = move |pg: usize| {
@@ -4249,6 +4442,7 @@ mod tests {
                 drain_rx,
                 None,
                 Some(client),
+                None,
             )
         });
         let mem_addr = mem as usize;
@@ -5103,7 +5297,7 @@ mod tests {
         let stats = Stats::default();
         for pg in 0..npages {
             let addr = mem as u64 + (pg * hp) as u64;
-            assert_eq!(serve_timed(&uffd, &mappings, &backing, hp, addr, &stats), ServeOutcome::Served);
+            assert_eq!(serve_timed(&uffd, &mappings, &backing, hp, addr, &stats, None), ServeOutcome::Served);
         }
         let s = stats.snapshot();
         assert_eq!((s.faults_cold, s.faults_hot), (1, 1));
@@ -5136,7 +5330,7 @@ mod tests {
         // A retry after the REMOVE that deferred it, as the handler loop makes.
         let mut deferred = vec![addr];
         let stats = Stats::default();
-        retry_deferred(&uffd, &mappings, &backing, 4096, &mut deferred, None, &stats);
+        retry_deferred(&uffd, &mappings, &backing, 4096, &mut deferred, None, &stats, None);
         let s = stats.snapshot();
         assert_eq!((s.faults_unregistered, s.faults_failed_transient, deferred.len()), (1, 0, 0));
         // SAFETY: unmap the region mapped by registered_guest.
@@ -5184,6 +5378,617 @@ mod tests {
         assert_eq!(run, Run { start: 0x10_2000, page: 0x10_2000, end: 0x10_3000, file: 3 * 4096 });
         assert_eq!(run.src(&backing, run.start), backing.src_ptr(3 * 4096));
         assert!(fault_run(&mappings, &backing, 4096, 0x20_0000).is_none());
+    }
+
+
+    /// Word `w` of page `pg`'s content under `seed`; never zero, so a page that reads
+    /// as zeros was never copied.
+    fn golden_word(seed: u64, pg: usize, w: usize) -> u64 {
+        let mut x = seed ^ ((pg as u64) << 20) ^ w as u64 ^ 0x9e37_79b9_7f4a_7c15;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (x ^ (x >> 31)) | 1
+    }
+
+    fn golden_page(seed: u64, pg: usize) -> Vec<u8> {
+        (0..4096 / 8).flat_map(|w| golden_word(seed, pg, w).to_ne_bytes()).collect()
+    }
+
+    /// A memory file of `npages` pages, each `golden_page(seed, pg)`, only those set in
+    /// `only` when given (a sparse overlay), dropped from the page cache. Returns it
+    /// and whether this filesystem let the pages go cold.
+    fn golden_file(dir: &Path, name: &str, npages: usize, seed: u64, only: Option<&PresenceBitmap>) -> (PathBuf, bool) {
+        use std::os::unix::fs::FileExt;
+        let path = dir.join(name);
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len((npages * 4096) as u64).unwrap();
+        for pg in (0..npages).filter(|&pg| only.is_none_or(|p| p.is_set(pg))) {
+            f.write_all_at(&golden_page(seed, pg), (pg * 4096) as u64).unwrap();
+        }
+        f.sync_all().unwrap();
+        // SAFETY: a valid fd and an in-file range.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, (npages * 4096) as i64, libc::POSIX_FADV_DONTNEED) };
+        let map = mmap_snapshot(&path).unwrap();
+        let cold = resident(map.addr, 4096) == Some(false);
+        (path, cold)
+    }
+
+    /// xorshift64, seeded: deterministic shuffles and choices for the stress tests.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn shuffled(&mut self, n: usize) -> Vec<usize> {
+            let mut v: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                v.swap(i, self.below(i + 1));
+            }
+            v
+        }
+    }
+
+    /// A handler thread running [`run`] over guest memory registered with `uffd`.
+    struct Running {
+        shutdown: mpsc::Sender<()>,
+        drain: mpsc::SyncSender<mpsc::SyncSender<()>>,
+        stats: Arc<Stats>,
+        thread: thread::JoinHandle<HandlerExit>,
+    }
+
+    impl Running {
+        fn start(uffd: &Uffd, mappings: &[GuestRegionUffdMapping], backing: Backing, workers: u32) -> Self {
+            let fetch = (workers > 0).then(|| Fetcher::new(FetchPool::start(workers, Arc::new(Vec::new())).unwrap(), workers));
+            Self::with_fetcher(uffd, mappings, backing, fetch)
+        }
+
+        fn with_fetcher(uffd: &Uffd, mappings: &[GuestRegionUffdMapping], backing: Backing, fetch: Option<Fetcher>) -> Self {
+            // SAFETY: `uffd` is alive; the duplicate is owned only by the handler.
+            let handler_uffd = unsafe { Uffd::from_raw_fd(libc::dup(uffd.as_raw_fd())) };
+            let (shutdown, shutdown_rx) = mpsc::channel();
+            let (drain, drain_rx) = mpsc::sync_channel(0);
+            let stats = Arc::new(Stats::default());
+            let (mappings, s) = (mappings.to_vec(), Arc::clone(&stats));
+            let page_size = backing.page_size;
+            let thread = thread::spawn(move || {
+                run(
+                    handler_uffd,
+                    mappings,
+                    page_size,
+                    backing,
+                    Vec::new(),
+                    None,
+                    Arc::new(Vec::new()),
+                    s,
+                    shutdown_rx,
+                    drain_rx,
+                    None,
+                    None,
+                    fetch,
+                )
+            });
+            Self { shutdown, drain, stats, thread }
+        }
+
+        fn drain(&self) {
+            let (ack, done) = mpsc::sync_channel(0);
+            self.drain.send(ack).unwrap();
+            done.recv().unwrap();
+        }
+
+        fn stop(self) -> StatsSnapshot {
+            self.shutdown.send(()).unwrap();
+            assert_eq!(self.thread.join().unwrap(), HandlerExit::Clean);
+            self.stats.snapshot()
+        }
+    }
+
+    /// The bytes of guest page `pg`, read the way a vCPU would: faulting if absent.
+    fn guest_page(mem: usize, pg: usize) -> Vec<u8> {
+        // SAFETY: the page lies within registered guest memory the handler serves.
+        (0..4096).step_by(8).flat_map(|i| unsafe { ptr::read_volatile((mem + pg * 4096 + i) as *const u64) }.to_ne_bytes()).collect()
+    }
+
+    /// Many threads fault every page of a cold memory file in their own order, each
+    /// checking every byte, then every page is checked again: through the handler alone
+    /// and through fetch workers, from one file and from an overlay over a base whose
+    /// layers interleave within each fault-around block.
+    #[test]
+    fn parallel_faults_serve_every_page_from_its_layer() {
+        let npages = 2048;
+        for layered in [false, true] {
+            for workers in [0u32, 1, 4] {
+                let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+                let dir = tempfile::tempdir().unwrap();
+                let mut rng = Rng(0x5eed + u64::from(workers));
+                let mut present = PresenceBitmap::with_pages(npages);
+                // Runs of 1-7 pages flip layer, so blocks mix overlay and base pages.
+                let mut pg = 0;
+                let mut on = false;
+                while pg < npages {
+                    let len = 1 + rng.below(7);
+                    for p in pg..(pg + len).min(npages) {
+                        if on {
+                            present.set(p);
+                        }
+                    }
+                    pg += len;
+                    on = !on;
+                }
+                let (overlay, cold) = golden_file(dir.path(), "mem.diff", npages, 1, layered.then_some(&present));
+                let (base, present) = match layered {
+                    true => (Some(mmap_snapshot(&golden_file(dir.path(), "mem.base", npages, 2, None).0).unwrap()), Some(Arc::new(present))),
+                    false => (None, None),
+                };
+                let want = |pg: usize| match &present {
+                    Some(p) if !p.is_set(pg) => golden_page(2, pg),
+                    _ => golden_page(1, pg),
+                };
+                let backing = Backing {
+                    overlay: mmap_snapshot(&overlay).unwrap(),
+                    base,
+                    present: present.clone(),
+                    page_size: 4096,
+                    fault_around: 64 << 10,
+                    wp: false,
+                    local: None,
+                };
+                let handler = Running::start(&uffd, &mappings, backing, workers);
+                let memu = mem as usize;
+                let faulters: Vec<_> = (0..8u64)
+                    .map(|t| {
+                        let order = Rng(t + 1).shuffled(npages);
+                        let present = present.clone();
+                        thread::spawn(move || {
+                            for pg in order {
+                                let want = match &present {
+                                    Some(p) if !p.is_set(pg) => golden_page(2, pg),
+                                    _ => golden_page(1, pg),
+                                };
+                                assert!(guest_page(memu, pg) == want, "page {pg}");
+                            }
+                        })
+                    })
+                    .collect();
+                faulters.into_iter().for_each(|f| f.join().unwrap());
+                for pg in 0..npages {
+                    assert!(guest_page(memu, pg) == want(pg), "layered={layered} workers={workers} page {pg}");
+                }
+                let st = handler.stop();
+                assert_eq!(st.faults_failed_transient, 0);
+                if workers > 0 && cold {
+                    assert!(st.fetches > 0 && st.faults_fetched >= st.fetches, "{st:?}");
+                    assert_eq!(st.fetch_us.iter().sum::<u64>(), st.fetches);
+                }
+                if workers == 0 {
+                    assert_eq!((st.fetches, st.faults_fetched), (0, 0));
+                }
+                // SAFETY: unmap the region mapped by registered_guest.
+                unsafe { libc::munmap(mem, npages * 4096) };
+            }
+        }
+    }
+
+    /// Faulting threads race a balloon discarding random ranges and a stream of drains,
+    /// with fetch workers on. A discarded range must read as zeros from the moment its
+    /// discard returns, as no copy may land after the REMOVE is handled; every other
+    /// page holds its snapshot content; nothing reads as a mix of the two.
+    #[test]
+    fn discards_and_drains_racing_fetched_faults_never_resurrect_snapshot_data() {
+        for seed in [1u64, 2, 3] {
+            discard_stress(seed);
+        }
+    }
+
+    fn discard_stress(seed: u64) {
+        use std::sync::atomic::AtomicBool;
+        let npages = 4096;
+        let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = golden_file(dir.path(), "mem.snap", npages, seed, None);
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: 4096,
+            fault_around: 64 << 10,
+            wp: false,
+            local: None,
+        };
+        let handler = Arc::new(Running::start(&uffd, &mappings, backing, 4));
+        let discarded: Arc<Vec<AtomicBool>> = Arc::new((0..npages).map(|_| AtomicBool::new(false)).collect());
+        let memu = mem as usize;
+        let zero = vec![0u8; 4096];
+        let faulters: Vec<_> = (0..6u64)
+            .map(|t| {
+                let (discarded, zero) = (Arc::clone(&discarded), zero.clone());
+                thread::spawn(move || {
+                    let mut rng = Rng(seed * 100 + t + 1);
+                    for _ in 0..3000 {
+                        let pg = rng.below(npages);
+                        let was = discarded[pg].load(Ordering::Acquire);
+                        let got = guest_page(memu, pg);
+                        if was {
+                            assert!(got == zero, "seed {seed}: page {pg} read snapshot data after its discard");
+                        } else {
+                            // A discard can zap the page between word reads; any other
+                            // word means a wrong copy.
+                            let want = golden_page(seed, pg);
+                            let ok = got == want
+                                || got == zero
+                                || got.chunks(8).zip(want.chunks(8)).all(|(g, w)| g == w || g == [0u8; 8]);
+                            assert!(ok, "seed {seed}: page {pg} holds neither its content nor zeros");
+                        }
+                    }
+                })
+            })
+            .collect();
+        let balloon = {
+            let (discarded, zero) = (Arc::clone(&discarded), zero.clone());
+            thread::spawn(move || {
+                let mut rng = Rng(seed * 1000 + 7);
+                for _ in 0..60 {
+                    // 1-16 pages anywhere: discards split fault-around blocks and runs.
+                    let (start, len) = (rng.below(npages), 1 + rng.below(16));
+                    let len = len.min(npages - start);
+                    // SAFETY: the range lies within registered guest memory.
+                    let rc = unsafe { libc::madvise((memu + start * 4096) as *mut libc::c_void, len * 4096, libc::MADV_DONTNEED) };
+                    assert_eq!(rc, 0);
+                    for pg in start..start + len {
+                        discarded[pg].store(true, Ordering::Release);
+                    }
+                    for pg in start..start + len {
+                        assert!(guest_page(memu, pg) == zero, "seed {seed}: page {pg} not zero after discard");
+                    }
+                    thread::sleep(Duration::from_micros(200));
+                }
+            })
+        };
+        let drainer = {
+            let handler = Arc::clone(&handler);
+            thread::spawn(move || {
+                for _ in 0..40 {
+                    handler.drain();
+                    thread::sleep(Duration::from_micros(500));
+                }
+            })
+        };
+        faulters.into_iter().for_each(|f| f.join().unwrap());
+        balloon.join().unwrap();
+        drainer.join().unwrap();
+        for pg in 0..npages {
+            let want = if discarded[pg].load(Ordering::Acquire) { zero.clone() } else { golden_page(seed, pg) };
+            assert!(guest_page(memu, pg) == want, "seed {seed}: page {pg} final");
+        }
+        let st = Arc::into_inner(handler).unwrap().stop();
+        assert_eq!(st.faults_failed_transient, 0, "{st:?}");
+        // SAFETY: unmap the region mapped by registered_guest.
+        unsafe { libc::munmap(mem, npages * 4096) };
+    }
+
+    /// Faults waiting on fetches that never land (a pool without workers) are served
+    /// by a drain, and otherwise by the deadline.
+    #[test]
+    fn a_drain_or_the_deadline_serves_faults_whose_fetch_never_lands() {
+        let npages = 64;
+        for drain in [true, false] {
+            let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+            let dir = tempfile::tempdir().unwrap();
+            let (path, cold) = golden_file(dir.path(), "mem.snap", npages, 9, None);
+            if !cold {
+                eprintln!("skipping: this filesystem keeps dropped pages cached");
+                return;
+            }
+            let backing = Backing {
+                overlay: mmap_snapshot(&path).unwrap(),
+                base: None,
+                present: None,
+                page_size: 4096,
+                fault_around: 0,
+                wp: false,
+                local: None,
+            };
+            let deadline = if drain { Duration::from_secs(60) } else { Duration::from_millis(50) };
+            let fetcher = Fetcher::new(FetchPool::start(0, Arc::new(Vec::new())).unwrap(), 0).with_deadline(deadline);
+            let handler = Running::with_fetcher(&uffd, &mappings, backing, Some(fetcher));
+            let memu = mem as usize;
+            // Every eighth page: far enough apart that read-around keeps each cold.
+            let pages: Vec<usize> = (0..npages).step_by(8).collect();
+            let faulters: Vec<_> = pages.iter().map(|&pg| thread::spawn(move || guest_page(memu, pg))).collect();
+            let started = Instant::now();
+            while handler.stats.faults_fetched.load(Ordering::Relaxed) < pages.len() as u64 {
+                assert!(started.elapsed() < Duration::from_secs(10), "faults did not reach the fetcher");
+                thread::sleep(Duration::from_millis(1));
+            }
+            if drain {
+                handler.drain();
+            }
+            for (f, &pg) in faulters.into_iter().zip(&pages) {
+                assert!(f.join().unwrap() == golden_page(9, pg), "page {pg}");
+            }
+            let st = handler.stop();
+            assert_eq!(st.fetch_expired, if drain { 0 } else { pages.len() as u64 });
+            assert_eq!(st.faults_served, pages.len() as u64);
+            // SAFETY: unmap the region mapped by registered_guest.
+            unsafe { libc::munmap(mem, npages * 4096) };
+        }
+    }
+
+    /// With fetch workers, a fault on a chunk not yet local still waits for the chunk
+    /// server and nothing reads the chunk early, while local cold pages are fetched.
+    #[test]
+    fn fetch_workers_leave_chunks_not_yet_local_to_the_chunk_server() {
+        use std::os::unix::fs::FileExt;
+        let ps = 4096usize;
+        let npages = 16;
+        let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len((npages * ps) as u64).unwrap();
+        for pg in (0..npages).filter(|pg| !(4..8).contains(pg)) {
+            f.write_at(&golden_page(5, pg), (pg * ps) as u64).unwrap();
+        }
+        f.sync_all().unwrap();
+        // SAFETY: a valid fd and an in-file range.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, (npages * ps) as i64, libc::POSIX_FADV_DONTNEED) };
+        let (soft, hard) = (Duration::from_secs(5), Duration::from_secs(30));
+        let (listener, client, local) = chunk_fixture(dir.path(), 4 * ps as u64, 4, &[1], soft, hard);
+        let (mut server, _) = listener.accept().unwrap();
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: ps,
+            fault_around: 8 * ps,
+            wp: false,
+            local: Some(local),
+        };
+        // SAFETY: `uffd` is alive; the duplicate is owned only by the handler.
+        let handler_uffd = unsafe { Uffd::from_raw_fd(libc::dup(uffd.as_raw_fd())) };
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        let (_drain_tx, drain_rx) = mpsc::sync_channel(0);
+        let stats = Arc::new(Stats::default());
+        let s = Arc::clone(&stats);
+        let handler = thread::spawn(move || {
+            let fetch = Fetcher::new(FetchPool::start(2, Arc::new(Vec::new())).unwrap(), 2);
+            run(
+                handler_uffd, mappings, ps, backing, Vec::new(), None, Arc::new(Vec::new()), s, shutdown_rx, drain_rx, None,
+                Some(client), Some(fetch),
+            )
+        });
+        let memu = mem as usize;
+        assert!(guest_page(memu, 1) == golden_page(5, 1));
+        thread::sleep(Duration::from_millis(100));
+        let resident = resident_pages(mem, npages);
+        assert!(resident[..4].iter().all(|&r| r), "the fetched run fills local chunk 0");
+        assert!(!resident[4..8].contains(&true), "missing chunk 1 left alone");
+        let guest = thread::spawn(move || guest_page(memu, 6));
+        assert_eq!(read_msg(&mut server), chunk_msg(CHUNK_FETCH, (0, 1), PRIORITY_FAULT));
+        for pg in 4..8 {
+            f.write_at(&golden_page(5, pg), (pg * ps) as u64).unwrap();
+        }
+        server.write_all(&chunk_msg(CHUNK_READY, (0, 1), 0)).unwrap();
+        assert!(guest.join().unwrap() == golden_page(5, 6));
+        for pg in 0..npages {
+            assert!(guest_page(memu, pg) == golden_page(5, pg), "page {pg}");
+        }
+        shutdown_tx.send(()).unwrap();
+        assert_eq!(handler.join().unwrap(), HandlerExit::Clean);
+        assert_eq!(stats.snapshot().faults_failed_transient, 0);
+        // SAFETY: unmap the region mapped above.
+        unsafe { libc::munmap(mem, npages * ps) };
+    }
+
+    /// Pages installed after a fetch are write-protected like any other copy, so a read
+    /// served through the workers never makes a page writable or dirty.
+    #[test]
+    fn fetched_pages_install_write_protected() {
+        let npages = 256;
+        let (mem, mappings) = anon_guest(npages * 4096);
+        let (uffd, wp) = match create_and_register(&mappings, None, Some(WP_FEATURES)) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("skipping: userfaultfd unavailable: {e}");
+                return;
+            }
+        };
+        if !wp {
+            assert!(!wp_required(), "this kernel offers async WP, yet copies fell back");
+            eprintln!("skipping: no async userfaultfd write protection on this kernel");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = golden_file(dir.path(), "mem.snap", npages, 3, None);
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: 4096,
+            fault_around: 64 << 10,
+            wp: true,
+            local: None,
+        };
+        let handler = Running::start(&uffd, &mappings, backing, 4);
+        let memu = mem as usize;
+        let readers: Vec<_> = (0..4u64)
+            .map(|t| thread::spawn(move || Rng(t + 11).shuffled(npages).into_iter().all(|pg| guest_page(memu, pg) == golden_page(3, pg))))
+            .collect();
+        assert!(readers.into_iter().all(|r| r.join().unwrap()));
+        for pg in 0..npages {
+            assert!(uffd_wp((memu + pg * 4096) as *const libc::c_void), "page {pg} lost write protection on a read");
+        }
+        handler.stop();
+        // SAFETY: unmap the region mapped above.
+        unsafe { libc::munmap(mem, npages * 4096) };
+    }
+
+    /// KVM's dirty log when a vCPU reads page 2 and writes page 3, both served by the
+    /// handler through `workers` fetch workers; the code page is copied up front.
+    #[cfg(target_arch = "x86_64")]
+    fn guest_dirty_log_served(workers: u32) -> Option<(u64, bool)> {
+        use kvm_bindings::{KVM_MEM_LOG_DIRTY_PAGES, kvm_userspace_memory_region};
+        use kvm_ioctls::{Kvm, VcpuExit};
+
+        let ps = 4096usize;
+        let total = 4 * ps;
+        let (mem, mappings) = anon_guest(total);
+        let (uffd, wp) = create_and_register(&mappings, None, Some(WP_FEATURES)).ok()?;
+        // Real mode at 0x1000: mov al, [0x2000]; mov [0x3000], al; hlt.
+        let mut code = vec![0u8; 2 * ps];
+        code[ps..ps + 7].copy_from_slice(&[0xa0, 0x00, 0x20, 0xa2, 0x00, 0x30, 0xf4]);
+        // SAFETY: `code` covers pages 0 and 1, both registered.
+        unsafe { uffd_copy(&uffd, code.as_ptr().cast(), mem, 2 * ps, wp) }.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        let mut image = vec![0u8; total];
+        image[2 * ps] = 0x5a;
+        std::fs::write(&path, &image).unwrap();
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: ps,
+            fault_around: 0,
+            wp,
+            local: None,
+        };
+        let handler = Running::start(&uffd, &mappings, backing, workers);
+
+        let kvm = Kvm::new().unwrap();
+        let vm = kvm.create_vm().unwrap();
+        let region = kvm_userspace_memory_region {
+            slot: 0,
+            flags: KVM_MEM_LOG_DIRTY_PAGES,
+            guest_phys_addr: 0,
+            memory_size: total as u64,
+            userspace_addr: mem as u64,
+        };
+        // SAFETY: `mem` stays mapped until the VM is dropped below.
+        unsafe { vm.set_user_memory_region(region) }.unwrap();
+        let mut vcpu = vm.create_vcpu(0).unwrap();
+        let mut sregs = vcpu.get_sregs().unwrap();
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        vcpu.set_sregs(&sregs).unwrap();
+        let mut regs = vcpu.get_regs().unwrap();
+        regs.rip = ps as u64;
+        regs.rflags = 2;
+        vcpu.set_regs(&regs).unwrap();
+        assert!(matches!(vcpu.run().unwrap(), VcpuExit::Hlt));
+        let dirty = vm.get_dirty_log(0, total).unwrap()[0];
+        // SAFETY: page 3 was written by the guest.
+        assert_eq!(unsafe { *mem.cast::<u8>().add(3 * ps) }, 0x5a);
+        drop(vcpu);
+        drop(vm);
+        let st = handler.stop();
+        assert!(st.faults_served >= 2, "{st:?}");
+        // SAFETY: the VM no longer maps the region.
+        unsafe { libc::munmap(mem, total) };
+        Some((dirty, wp))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn kvm_logs_only_written_pages_dirty_when_faults_are_fetched() {
+        for workers in [0u32, 2] {
+            match guest_dirty_log_served(workers) {
+                Some((dirty, true)) => assert_eq!(dirty, 0b1000, "workers {workers}: only the written page"),
+                Some((_, false)) => {
+                    assert!(!wp_required(), "this kernel offers async WP, yet copies fell back");
+                    eprintln!("skipping: no async userfaultfd write protection here");
+                    return;
+                }
+                None => {
+                    eprintln!("skipping: userfaultfd unavailable");
+                    return;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setup_rejects_too_many_fetch_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let mut cfg = config_from_paths(&path, None, None, None, false, false, false, 0, false);
+        cfg.fault_fetch_workers = MAX_FETCH_WORKERS + 1;
+        let state = GuestMemoryState::default();
+        let err = setup(cfg, &state, None, false, HugePageConfig::None, Arc::new(Vec::new())).err().unwrap();
+        assert!(matches!(err, InternalUffdError::FetchWorkersInvalid(65)), "{err}");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// A fault's run holds its page, stays within its block and region, takes only
+        /// pages of the faulting page's layer whose chunks are local, and stops only at
+        /// the block, the region, a change of layer or a missing chunk.
+        #[test]
+        fn fault_run_is_the_largest_same_source_local_run_in_the_block(
+            presence in proptest::collection::vec(proptest::prelude::any::<u64>(), 4),
+            local in proptest::prelude::any::<u64>(),
+            region_pages in 64usize..256,
+            region_offset_pages in 0usize..4,
+            block_log in 1u32..7,
+            fault in 0usize..256,
+        ) {
+            let ps = 4096u64;
+            let npages = 256usize;
+            let dir = tempfile::tempdir().unwrap();
+            let (ov, base) = (dir.path().join("mem.diff"), dir.path().join("mem.base"));
+            std::fs::write(&ov, vec![0u8; npages * 4096]).unwrap();
+            std::fs::write(&base, vec![0u8; npages * 4096]).unwrap();
+            let present = PresenceBitmap { bits: presence };
+            // Chunks of four pages; set bits are local, in both layers alike.
+            let chunks = || Some(Arc::new(ChunkBits(vec![AtomicU64::new(local)])));
+            let backing = Backing {
+                overlay: mmap_snapshot(&ov).unwrap(),
+                base: Some(mmap_snapshot(&base).unwrap()),
+                present: Some(Arc::new(present)),
+                page_size: 4096,
+                fault_around: (4096usize) << block_log,
+                wp: false,
+                local: Some(LocalChunks { size: 4 * ps, layers: [chunks(), chunks()] }),
+            };
+            let region_offset = region_offset_pages as u64 * ps;
+            let region_pages = region_pages.min(npages - region_offset_pages);
+            #[allow(deprecated)]
+            let mappings = vec![GuestRegionUffdMapping {
+                base_host_virt_addr: 0x4000_0000,
+                size: region_pages * 4096,
+                offset: region_offset,
+                page_size: 4096,
+                page_size_kib: 4096,
+            }];
+            let fault = fault % region_pages;
+            let addr = 0x4000_0000 + fault as u64 * ps + 123;
+            let run = fault_run(&mappings, &backing, 4096, addr).unwrap();
+            let base_addr = 0x4000_0000u64;
+            let file = |a: u64| region_offset + (a - base_addr);
+            let layer = |a: u64| backing.present.as_ref().unwrap().is_set((file(a) / ps) as usize);
+            let page = base_addr + fault as u64 * ps;
+            let block = ps << block_log;
+            let lo = (page - (file(page) & (block - 1))).max(base_addr);
+            let hi = (page - (file(page) & (block - 1)) + block).min(base_addr + (region_pages as u64) * ps);
+            proptest::prop_assert_eq!(run.page, page);
+            proptest::prop_assert!(lo <= run.start && run.start <= page && page < run.end && run.end <= hi);
+            proptest::prop_assert_eq!(run.file, file(run.start));
+            let same = |a: u64| layer(a) == layer(page) && backing.missing(file(a)).is_none();
+            for a in (run.start..run.end).step_by(4096) {
+                proptest::prop_assert!(a == page || same(a), "page {:#x} of the run is from elsewhere", a);
+            }
+            proptest::prop_assert!(run.start == lo || !same(run.start - ps));
+            proptest::prop_assert!(run.end == hi || !same(run.end));
+        }
     }
 
     #[test]
