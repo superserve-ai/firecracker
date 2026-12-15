@@ -4912,7 +4912,8 @@ mod tests {
     fn record_restore(access_log: Option<&[usize]>, touch: &[usize]) -> Option<(String, StatsSnapshot)> {
         let ps = 4096usize;
         let block = SKIP_ZERO_BLOCK as usize;
-        if let Err(e) = UffdBuilder::new().user_mode_only(true).create() {
+        // The same kernel-mode faults `setup` asks for, which an unprivileged host may refuse.
+        if let Err(e) = UffdBuilder::new().user_mode_only(false).create() {
             eprintln!("skipping record test: userfaultfd unavailable: {e:?}");
             return None;
         }
