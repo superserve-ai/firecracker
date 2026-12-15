@@ -176,6 +176,73 @@ struct Stats {
     precopy_pages: AtomicU64,
     fault_around_pages: AtomicU64,
     precopy_cold_pages: AtomicU64,
+    fault_us: Buckets<FAULT_BUCKETS>,
+    faults_cold: AtomicU64,
+    cold_ns: AtomicU64,
+    cold_us: Buckets<FAULT_BUCKETS>,
+    faults_hot: AtomicU64,
+    hot_ns: AtomicU64,
+    hot_us: Buckets<FAULT_BUCKETS>,
+    residency_tick: AtomicU64,
+    prefetch_ns: AtomicU64,
+    precopy_ns: AtomicU64,
+    poll_wakes: AtomicU64,
+    events_per_wake: Buckets<BATCH_BUCKETS>,
+    events_per_wake_max: AtomicU64,
+}
+
+/// Fault service-time buckets: the first holds times under 4 µs, each later one twice
+/// the span of the one before, and the last 4096 µs and up.
+const FAULT_BUCKETS: usize = 12;
+/// Events read per poll wake-up: bucket i holds counts up to 2^i, the last the rest.
+const BATCH_BUCKETS: usize = 8;
+/// One fault in this many has its source's residency read, splitting cold faults from
+/// hot ones at the cost of a `mincore` on that fault alone.
+const RESIDENCY_SAMPLE: u64 = 16;
+
+/// A histogram of relaxed counters.
+#[derive(Debug)]
+struct Buckets<const N: usize>([AtomicU64; N]);
+
+impl<const N: usize> Default for Buckets<N> {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| AtomicU64::new(0)))
+    }
+}
+
+impl<const N: usize> Buckets<N> {
+    fn add(&self, bucket: usize) {
+        self.0[bucket.min(N - 1)].fetch_add(1, Ordering::Relaxed);
+    }
+    fn snapshot(&self) -> [u64; N] {
+        std::array::from_fn(|i| self.0[i].load(Ordering::Relaxed))
+    }
+}
+
+fn fault_bucket(ns: u64) -> usize {
+    ((ns / 1000).max(1).ilog2() as usize).saturating_sub(1)
+}
+
+fn batch_bucket(events: u64) -> usize {
+    events.next_power_of_two().ilog2() as usize
+}
+
+/// Whether every host page of the `len` bytes mapped at `addr` (page-aligned) is in
+/// the page cache, reading at most the first 2 MiB; None if residency can't be read.
+fn resident(addr: *const u8, len: usize) -> Option<bool> {
+    let host = crate::arch::host_page_size();
+    let mut vec = [0u8; 512];
+    let n = len.div_ceil(host).min(vec.len());
+    // SAFETY: `addr` is page-aligned inside a file mapping covering `n` host pages,
+    // and `vec` has a byte for each.
+    if unsafe { libc::mincore(addr as *mut libc::c_void, n * host, vec.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    Some(vec[..n].iter().all(|b| b & 1 == 1))
+}
+
+fn elapsed_ns(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Snapshot of [`Stats`] returned to external callers. Each field is a monotonic counter
@@ -216,6 +283,33 @@ pub struct StatsSnapshot {
     /// Pages a resident pre-copy left to the guest's faults because their file pages
     /// were not in the page cache.
     pub precopy_cold_pages: u64,
+    /// Page-fault services by time taken: the first bucket counts those under 4 µs,
+    /// each later one twice the span of the one before, and the last 4096 µs and up.
+    pub fault_us: [u64; FAULT_BUCKETS],
+    /// Of the faults sampled for residency, those whose source was not wholly in the
+    /// page cache, so serving them read the disk.
+    pub faults_cold: u64,
+    /// Nanoseconds spent serving the cold faults.
+    pub cold_ns: u64,
+    /// The cold faults by time taken, bucketed as `fault_us`.
+    pub cold_us: [u64; FAULT_BUCKETS],
+    /// Of the faults sampled for residency, those whose source was in the page cache.
+    pub faults_hot: u64,
+    /// Nanoseconds spent serving the hot faults.
+    pub hot_ns: u64,
+    /// The hot faults by time taken, bucketed as `fault_us`.
+    pub hot_us: [u64; FAULT_BUCKETS],
+    /// Nanoseconds the handler thread spent on access-log prefetch, which a fault
+    /// arriving meanwhile waits behind.
+    pub prefetch_ns: u64,
+    /// Nanoseconds the handler thread spent installing pre-copied chunks.
+    pub precopy_ns: u64,
+    /// Poll wake-ups that read at least one event.
+    pub poll_wakes: u64,
+    /// Those wake-ups by events read: bucket i counts up to 2^i, the last the rest.
+    pub events_per_wake: [u64; BATCH_BUCKETS],
+    /// Most events read in one wake-up.
+    pub events_per_wake_max: u64,
 }
 
 impl Stats {
@@ -233,7 +327,43 @@ impl Stats {
             precopy_pages: self.precopy_pages.load(Ordering::Relaxed),
             fault_around_pages: self.fault_around_pages.load(Ordering::Relaxed),
             precopy_cold_pages: self.precopy_cold_pages.load(Ordering::Relaxed),
+            fault_us: self.fault_us.snapshot(),
+            faults_cold: self.faults_cold.load(Ordering::Relaxed),
+            cold_ns: self.cold_ns.load(Ordering::Relaxed),
+            cold_us: self.cold_us.snapshot(),
+            faults_hot: self.faults_hot.load(Ordering::Relaxed),
+            hot_ns: self.hot_ns.load(Ordering::Relaxed),
+            hot_us: self.hot_us.snapshot(),
+            prefetch_ns: self.prefetch_ns.load(Ordering::Relaxed),
+            precopy_ns: self.precopy_ns.load(Ordering::Relaxed),
+            poll_wakes: self.poll_wakes.load(Ordering::Relaxed),
+            events_per_wake: self.events_per_wake.snapshot(),
+            events_per_wake_max: self.events_per_wake_max.load(Ordering::Relaxed),
         }
+    }
+
+    /// Counts a fault served in `ns`, with its source's residency when it was read.
+    fn fault(&self, ns: u64, hot: Option<bool>) {
+        self.fault_ns.fetch_add(ns, Ordering::Relaxed);
+        self.fault_us.add(fault_bucket(ns));
+        let (count, total, hist) = match hot {
+            Some(true) => (&self.faults_hot, &self.hot_ns, &self.hot_us),
+            Some(false) => (&self.faults_cold, &self.cold_ns, &self.cold_us),
+            None => return,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        total.fetch_add(ns, Ordering::Relaxed);
+        hist.add(fault_bucket(ns));
+    }
+
+    /// Counts a poll wake-up that read `events` events.
+    fn wake(&self, events: u64) {
+        if events == 0 {
+            return;
+        }
+        self.poll_wakes.fetch_add(1, Ordering::Relaxed);
+        self.events_per_wake.add(batch_bucket(events));
+        self.events_per_wake_max.fetch_max(events, Ordering::Relaxed);
     }
 }
 
@@ -1897,7 +2027,10 @@ fn run(
 
         if pfds[0].revents == 0 {
             if let Some(p) = precopy.as_mut() {
-                match p.step(&uffd, &mappings, page_size, backing.wp, &stats) {
+                let started = Instant::now();
+                let step = p.step(&uffd, &mappings, page_size, backing.wp, &stats);
+                stats.precopy_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
+                match step {
                     PrecopyStep::Copied => {
                         precopy_queued = true;
                         continue;
@@ -1910,6 +2043,7 @@ fn run(
                 }
             }
             if prefetch_cursor < prefetch_offsets.len() {
+                let started = Instant::now();
                 prefetch_one(
                     &uffd,
                     &mappings,
@@ -1918,23 +2052,28 @@ fn run(
                     prefetch_offsets[prefetch_cursor],
                     &stats,
                 );
+                stats.prefetch_ns.fetch_add(elapsed_ns(started), Ordering::Relaxed);
                 prefetch_cursor += 1;
             }
             continue;
         }
 
+        let mut events = 0;
         loop {
             match uffd.read_event() {
-                Ok(Some(ev)) => handle_event(
-                    &uffd,
-                    &mappings,
-                    &backing,
-                    page_size,
-                    ev,
-                    recorder.as_mut(),
-                    &mut deferred,
-                    &stats,
-                ),
+                Ok(Some(ev)) => {
+                    events += 1;
+                    handle_event(
+                        &uffd,
+                        &mappings,
+                        &backing,
+                        page_size,
+                        ev,
+                        recorder.as_mut(),
+                        &mut deferred,
+                        &stats,
+                    )
+                }
                 Ok(None) => break,
                 Err(UffdCrateError::SystemError(e))
                     if std::io::Error::from(e).raw_os_error() == Some(libc::EAGAIN) =>
@@ -1954,6 +2093,7 @@ fn run(
                 }
             }
         }
+        stats.wake(events);
     }
 }
 
@@ -2092,6 +2232,11 @@ fn serve_timed(
     if file_offset(mappings, page_size, addr).is_some_and(|off| backing.missing(off).is_some()) {
         return ServeOutcome::Waiting;
     }
+    let hot = match stats.residency_tick.fetch_add(1, Ordering::Relaxed) % RESIDENCY_SAMPLE {
+        0 => fault_run(mappings, backing, page_size, addr)
+            .and_then(|run| resident(run.src(backing, run.start), (run.end - run.start) as usize)),
+        _ => None,
+    };
     let started = Instant::now();
     let outcome = match fault_around(uffd, mappings, backing, page_size, addr) {
         Some(extra) => {
@@ -2100,10 +2245,7 @@ fn serve_timed(
         }
         None => serve_pagefault(uffd, mappings, backing, page_size, addr),
     };
-    stats.fault_ns.fetch_add(
-        u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
+    stats.fault(elapsed_ns(started), hot);
     outcome
 }
 
@@ -2241,33 +2383,44 @@ fn serve_pagefault(
     }
 }
 
-/// Serves a fault by copying the block of `backing.fault_around` bytes (aligned in
-/// guest memory) holding the faulting page instead of the page alone: from the fault
-/// to the block's end first, so the faulting vCPU wakes on that copy, then the
-/// block's start up to the fault.
-/// The block is cut to its region and to the pages sharing the faulting page's
-/// source, as a layered page comes from either file. Returns the pages placed beside
-/// the faulting one once that page has landed; None leaves the fault to
-/// [`serve_pagefault`], which handles every refusal (a resident page, a queued
-/// REMOVE, an unregistered range).
-fn fault_around(
-    uffd: &Uffd,
+/// The pages a fault at `addr` copies: guest addresses `[start, end)` around the
+/// faulting page at `page`, all from one source file, contiguous there from `file`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Run {
+    start: u64,
+    page: u64,
+    end: u64,
+    file: u64,
+}
+
+impl Run {
+    /// Source pointer for the guest address `a` within the run.
+    fn src(&self, backing: &Backing, a: u64) -> *const u8 {
+        backing.src_ptr(self.file + (a - self.start))
+    }
+}
+
+/// The block of `backing.fault_around` bytes (aligned in guest memory) holding the
+/// page at `addr`, cut to its region and to the pages sharing the faulting page's
+/// source, as a layered page comes from either file, and its local chunks; the page
+/// alone without fault-around. None outside every region.
+fn fault_run(
     mappings: &[GuestRegionUffdMapping],
     backing: &Backing,
     page_size: usize,
     addr: u64,
-) -> Option<u64> {
-    let block = backing.fault_around as u64;
-    if block == 0 {
-        return None;
-    }
+) -> Option<Run> {
     let ps = page_size as u64;
     let page_addr = addr & !(ps - 1);
     let region = mappings.iter().find(|r| {
         page_addr >= r.base_host_virt_addr && page_addr < r.base_host_virt_addr + r.size as u64
     })?;
-    let region_end = region.base_host_virt_addr + region.size as u64;
     let file_off = |a: u64| region.offset + (a - region.base_host_virt_addr);
+    let block = backing.fault_around as u64;
+    if block == 0 {
+        return Some(Run { start: page_addr, page: page_addr, end: page_addr + ps, file: file_off(page_addr) });
+    }
+    let region_end = region.base_host_virt_addr + region.size as u64;
     let source = |a: u64| match &backing.present {
         Some(p) if backing.base.is_some() => p.is_set((file_off(a) / ps) as usize),
         _ => true,
@@ -2287,11 +2440,31 @@ fn fault_around(
     while start > lo && same(start - ps) {
         start -= ps;
     }
+    Some(Run { start, page: page_addr, end, file: file_off(start) })
+}
+
+/// Serves a fault by copying its [`fault_run`] instead of the page alone: from the
+/// fault to the run's end first, so the faulting vCPU wakes on that copy, then the
+/// run's start up to the fault. Returns the pages placed beside the faulting one once
+/// that page has landed; None leaves the fault to [`serve_pagefault`], which handles
+/// every refusal (a resident page, a queued REMOVE, an unregistered range).
+fn fault_around(
+    uffd: &Uffd,
+    mappings: &[GuestRegionUffdMapping],
+    backing: &Backing,
+    page_size: usize,
+    addr: u64,
+) -> Option<u64> {
+    if backing.fault_around == 0 {
+        return None;
+    }
+    let run = fault_run(mappings, backing, page_size, addr)?;
+    let ps = page_size as u64;
     // SAFETY (both copies): the sources lie in the file chosen for every page of the
     // run, contiguous there, and the destinations in a region registered with this
     // UFFD, each for the length given.
     let copy = |from: u64, to: u64| {
-        let src = backing.src_ptr(file_off(from)).cast::<libc::c_void>();
+        let src = run.src(backing, from).cast::<libc::c_void>();
         let len = (to - from) as usize;
         match unsafe { uffd_copy(uffd, src, from as *mut libc::c_void, len, backing.wp) } {
             Ok(c) => Some(c as u64 / ps),
@@ -2299,11 +2472,11 @@ fn fault_around(
             Err(_) => None,
         }
     };
-    let ahead = copy(page_addr, end)?;
+    let ahead = copy(run.page, run.end)?;
     if ahead == 0 {
         return None;
     }
-    let behind = if start < page_addr { copy(start, page_addr).unwrap_or(0) } else { 0 };
+    let behind = if run.start < run.page { copy(run.start, run.page).unwrap_or(0) } else { 0 };
     Some(ahead - 1 + behind)
 }
 
@@ -4719,6 +4892,120 @@ mod tests {
         let mut v = release.to_str().unwrap_or("").split(['.', '-']);
         let mut next = || v.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
         (next(), next()) >= (6, 7)
+    }
+
+    #[test]
+    fn fault_and_batch_buckets_double_in_span() {
+        let us = |n: u64| fault_bucket(n * 1000);
+        assert_eq!([us(0), us(3), us(4), us(7), us(8), us(2047), us(2048)], [0, 0, 1, 1, 2, 9, 10]);
+        assert_eq!([us(4095), us(4096), us(1 << 30)], [10, 11, 29]);
+        let b = batch_bucket;
+        assert_eq!([b(1), b(2), b(3), b(4), b(5), b(64), b(65)], [0, 1, 2, 2, 3, 6, 7]);
+        let stats = Stats::default();
+        stats.fault(5_000_000_000, None);
+        stats.wake(1000);
+        let s = stats.snapshot();
+        assert_eq!(s.fault_us[FAULT_BUCKETS - 1], 1, "past the last edge lands in the last bucket");
+        assert_eq!(s.events_per_wake[BATCH_BUCKETS - 1], 1);
+    }
+
+    #[test]
+    fn stats_split_sampled_faults_by_residency_and_count_wakes() {
+        let stats = Stats::default();
+        stats.fault(3_000, Some(true));
+        stats.fault(200_000, Some(false));
+        stats.fault(10_000, None);
+        stats.wake(0);
+        stats.wake(3);
+        stats.wake(1);
+        let s = stats.snapshot();
+        assert_eq!((s.fault_ns, s.fault_us.iter().sum::<u64>()), (213_000, 3));
+        assert_eq!((s.faults_hot, s.hot_ns, s.hot_us[0]), (1, 3_000, 1));
+        assert_eq!((s.faults_cold, s.cold_ns, s.cold_us[fault_bucket(200_000)]), (1, 200_000, 1));
+        assert_eq!((s.poll_wakes, s.events_per_wake_max), (2, 3));
+        assert_eq!(&s.events_per_wake[..3], &[1, 0, 1]);
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["fault_us"].as_array().unwrap().len(), FAULT_BUCKETS);
+        assert_eq!(json["events_per_wake"].as_array().unwrap().len(), BATCH_BUCKETS);
+    }
+
+    #[test]
+    fn serve_timed_samples_one_fault_in_sixteen_for_residency() {
+        let hp = crate::arch::host_page_size();
+        if hp != 4096 {
+            return;
+        }
+        let npages = 2 * RESIDENCY_SAMPLE as usize;
+        let dir = tempfile::tempdir().unwrap();
+        // Page 0 is cold; the sampled faults are the first and the seventeenth.
+        let Some(path) = file_with_cold_pages(dir.path(), npages, &[0]) else {
+            eprintln!("skipping: this filesystem keeps dropped pages cached");
+            return;
+        };
+        let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: hp,
+            fault_around: 0,
+            wp: false,
+            local: None,
+        };
+        let stats = Stats::default();
+        for pg in 0..npages {
+            let addr = mem as u64 + (pg * hp) as u64;
+            assert_eq!(serve_timed(&uffd, &mappings, &backing, hp, addr, &stats), ServeOutcome::Served);
+        }
+        let s = stats.snapshot();
+        assert_eq!((s.faults_cold, s.faults_hot), (1, 1));
+        assert_eq!(s.fault_us.iter().sum::<u64>(), npages as u64);
+        assert!(s.cold_ns > 0 && s.hot_ns > 0 && s.fault_ns >= s.cold_ns + s.hot_ns);
+        // SAFETY: unmap the region mapped by registered_guest.
+        unsafe { libc::munmap(mem, npages * hp) };
+    }
+
+    #[test]
+    fn resident_reads_whole_ranges_and_caps_at_two_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(path) = file_with_cold_pages(dir.path(), 8, &[5]) else {
+            eprintln!("skipping: this filesystem keeps dropped pages cached");
+            return;
+        };
+        let map = mmap_snapshot(&path).unwrap();
+        let hp = crate::arch::host_page_size();
+        assert_eq!(resident(map.addr, 5 * hp), Some(true));
+        assert_eq!(resident(map.addr, 6 * hp), Some(false));
+        // SAFETY: page 6 lies within the mapping.
+        assert_eq!(resident(unsafe { map.addr.add(6 * hp) }, 2 * hp), Some(true));
+    }
+
+    #[test]
+    fn fault_run_is_the_faulting_page_alone_without_fault_around() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        std::fs::write(&path, vec![1u8; 8 * 4096]).unwrap();
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: 4096,
+            fault_around: 0,
+            wp: false,
+            local: None,
+        };
+        #[allow(deprecated)]
+        let mappings = vec![GuestRegionUffdMapping {
+            base_host_virt_addr: 0x10_0000,
+            size: 8 * 4096,
+            offset: 4096,
+            page_size: 4096,
+            page_size_kib: 4096,
+        }];
+        let run = fault_run(&mappings, &backing, 4096, 0x10_2010).unwrap();
+        assert_eq!(run, Run { start: 0x10_2000, page: 0x10_2000, end: 0x10_3000, file: 3 * 4096 });
+        assert_eq!(run.src(&backing, run.start), backing.src_ptr(3 * 4096));
+        assert!(fault_run(&mappings, &backing, 4096, 0x20_0000).is_none());
     }
 
     #[test]
