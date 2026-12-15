@@ -2104,6 +2104,11 @@ definitions:
         type: integer
         format: int64
         description: Most events read in one wake-up.
+      faults_unregistered:
+        type: integer
+        format: int64
+        description: Faults whose range a remove event unregistered before they were
+          served; the unregister woke them, so they needed no copy.
 
   MemoryHotplugStatus:
     type: object

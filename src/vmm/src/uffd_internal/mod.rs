@@ -189,6 +189,7 @@ struct Stats {
     poll_wakes: AtomicU64,
     events_per_wake: Buckets<BATCH_BUCKETS>,
     events_per_wake_max: AtomicU64,
+    faults_unregistered: AtomicU64,
 }
 
 /// Fault service-time buckets: the first holds times under 4 µs, each later one twice
@@ -310,6 +311,9 @@ pub struct StatsSnapshot {
     pub events_per_wake: [u64; BATCH_BUCKETS],
     /// Most events read in one wake-up.
     pub events_per_wake_max: u64,
+    /// Faults whose range a REMOVE unregistered before they were served: the
+    /// unregister woke them, so they need no copy.
+    pub faults_unregistered: u64,
 }
 
 impl Stats {
@@ -339,6 +343,7 @@ impl Stats {
             poll_wakes: self.poll_wakes.load(Ordering::Relaxed),
             events_per_wake: self.events_per_wake.snapshot(),
             events_per_wake_max: self.events_per_wake_max.load(Ordering::Relaxed),
+            faults_unregistered: self.faults_unregistered.load(Ordering::Relaxed),
         }
     }
 
@@ -2122,6 +2127,9 @@ fn retry_deferred(
                 still_deferred.push(addr);
             }
             ServeOutcome::Waiting => still_deferred.push(addr),
+            ServeOutcome::Unregistered => {
+                stats.faults_unregistered.fetch_add(1, Ordering::Relaxed);
+            }
             ServeOutcome::FailedTransient => {
                 stats.faults_failed_transient.fetch_add(1, Ordering::Relaxed);
             }
@@ -2208,6 +2216,9 @@ fn handle_event(
                     deferred.push(addr_u64);
                 }
                 ServeOutcome::Waiting => deferred.push(addr_u64),
+                ServeOutcome::Unregistered => {
+                    stats.faults_unregistered.fetch_add(1, Ordering::Relaxed);
+                }
                 ServeOutcome::FailedTransient => {
                     stats.faults_failed_transient.fetch_add(1, Ordering::Relaxed);
                 }
@@ -2335,6 +2346,9 @@ enum ServeOutcome {
     FailedTransient,
     /// The page's chunk is not local yet; retried once the chunk server makes it so.
     Waiting,
+    /// The page's range is no longer registered: a REMOVE unregistered it, which woke
+    /// the fault.
+    Unregistered,
 }
 
 fn serve_pagefault(
@@ -2376,6 +2390,7 @@ fn serve_pagefault(
             // Page already populated by another fault on the same address.
             ServeOutcome::Served
         }
+        Err(CopyError::Failed(libc::ENOENT)) => ServeOutcome::Unregistered,
         Err(e) => {
             log::error!("uffd-internal: UFFDIO_COPY failed at {page_addr:#x}: {e:?}");
             ServeOutcome::FailedTransient
@@ -4963,6 +4978,36 @@ mod tests {
         assert!(s.cold_ns > 0 && s.hot_ns > 0 && s.fault_ns >= s.cold_ns + s.hot_ns);
         // SAFETY: unmap the region mapped by registered_guest.
         unsafe { libc::munmap(mem, npages * hp) };
+    }
+
+    #[test]
+    fn a_fault_on_a_range_unregistered_since_counts_as_unregistered_not_failed() {
+        let Some((uffd, mem, mappings)) = registered_guest(2) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        std::fs::write(&path, vec![1u8; 2 * 4096]).unwrap();
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: 4096,
+            fault_around: 8192,
+            wp: false,
+            local: None,
+        };
+        // As a balloon REMOVE leaves it: page 1 unregistered after its fault was read.
+        // SAFETY: page 1 lies within the registered region.
+        uffd.unregister(unsafe { mem.cast::<u8>().add(4096) }.cast(), 4096).unwrap();
+        let addr = mem as u64 + 4096;
+        assert_eq!(serve_pagefault(&uffd, &mappings, &backing, 4096, addr), ServeOutcome::Unregistered);
+        // A retry after the REMOVE that deferred it, as the handler loop makes.
+        let mut deferred = vec![addr];
+        let stats = Stats::default();
+        retry_deferred(&uffd, &mappings, &backing, 4096, &mut deferred, None, &stats);
+        let s = stats.snapshot();
+        assert_eq!((s.faults_unregistered, s.faults_failed_transient, deferred.len()), (1, 0, 0));
+        // SAFETY: unmap the region mapped by registered_guest.
+        unsafe { libc::munmap(mem, 2 * 4096) };
     }
 
     #[test]
