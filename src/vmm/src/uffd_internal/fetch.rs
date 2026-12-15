@@ -20,8 +20,9 @@ use crate::seccomp::{BpfProgram, apply_filter};
 
 /// Most fetch workers a restore may ask for.
 pub(super) const MAX_FETCH_WORKERS: u32 = 64;
-/// Most runs being fetched for faults at once; past it a fault is served inline, as
-/// with no workers, so a fault storm can't grow the handler's memory without bound.
+/// Most fault fetches queued or running at once, expired ones included; past it a
+/// fault is served inline, as with no workers, so neither a fault storm nor stalled
+/// workers can grow the queue without bound.
 pub(super) const MAX_FETCHES: usize = 256;
 /// Access-log pages each worker may be fetching ahead of the guest.
 const PREFETCH_PER_WORKER: usize = 2;
@@ -141,13 +142,14 @@ impl FetchPool {
         cvar.notify_one();
     }
 
-    /// Drops every job no worker has taken yet, returning how many were prefetches.
-    fn clear(&self) -> usize {
+    /// Drops every job no worker has taken yet, returning how many were fault fetches
+    /// and how many prefetches.
+    fn clear(&self) -> (usize, usize) {
         let mut q = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let cleared = (q.faults.len(), q.prefetch.len());
         q.faults.clear();
-        let prefetches = q.prefetch.len();
         q.prefetch.clear();
-        prefetches
+        cleared
     }
 }
 
@@ -196,6 +198,8 @@ pub(super) struct Fetcher {
     waiting: HashMap<u64, Vec<u64>>,
     /// Fault fetches in the order queued, for the deadline; stale entries are skipped.
     order: VecDeque<(Instant, u64)>,
+    /// Fault fetches queued or running, whether or not a fault still waits on them.
+    fetching: usize,
     prefetching: usize,
     prefetch_cap: usize,
     deadline: Duration,
@@ -210,6 +214,7 @@ impl Fetcher {
             pool,
             waiting: HashMap::new(),
             order: VecDeque::new(),
+            fetching: 0,
             prefetching: 0,
             prefetch_cap: workers as usize * PREFETCH_PER_WORKER,
             deadline: FETCH_DEADLINE,
@@ -231,9 +236,10 @@ impl Fetcher {
     /// Queues a fetch of the run starting at `start`, `len` source bytes at `src`, for
     /// the fault at `addr`. False when fetching is off or full: serve it inline.
     pub(super) fn fetch(&mut self, start: u64, src: *const u8, len: usize, addr: u64) -> bool {
-        if self.waiting.len() >= MAX_FETCHES || self.pool.broken.load(Ordering::Relaxed) {
+        if self.fetching >= MAX_FETCHES || self.pool.broken.load(Ordering::Relaxed) {
             return false;
         }
+        self.fetching += 1;
         let queued = Instant::now();
         self.pool.push(Job {
             addr: src as usize,
@@ -271,6 +277,7 @@ impl Fetcher {
         while let Ok((tag, queued)) = self.pool.done.try_recv() {
             match tag {
                 FetchTag::Fault(start) => {
+                    self.fetching = self.fetching.saturating_sub(1);
                     if let Some(w) = self.waiting.remove(&start) {
                         faults.push((w, queued));
                     }
@@ -302,7 +309,9 @@ impl Fetcher {
     /// Every fault waiting on a fetch, for a drain to serve inline; queued fetches are
     /// dropped, and those already taken land later to no waiters.
     pub(super) fn take_waiting(&mut self) -> Vec<u64> {
-        self.prefetching = self.prefetching.saturating_sub(self.pool.clear());
+        let (faults, prefetches) = self.pool.clear();
+        self.fetching = self.fetching.saturating_sub(faults);
+        self.prefetching = self.prefetching.saturating_sub(prefetches);
         self.order.clear();
         self.waiting.drain().flat_map(|(_, w)| w).collect()
     }
@@ -417,6 +426,9 @@ mod tests {
         let late = now + Duration::from_millis(31);
         assert_eq!(f.expired(late).len(), MAX_FETCHES);
         assert_eq!((f.waiting(), f.next_expiry(late)), (0, None));
+        assert!(!f.fetch(1 << 40, src.as_ptr(), 4096, 1 << 40), "expired fetches still queued hold the cap");
+        assert_eq!(f.take_waiting(), Vec::<u64>::new());
+        assert!(f.fetch(1 << 40, src.as_ptr(), 4096, 1 << 40), "a drain drops the queue and frees the cap");
     }
 
     #[test]
