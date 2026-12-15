@@ -1349,7 +1349,7 @@ pub(crate) mod tests {
 
     thread_local! {
         /// Fails this thread's next memory save after its dump, as a failed flush would.
-        pub(super) static FAIL_AFTER_DUMP: std::cell::Cell<bool> =
+        pub(crate) static FAIL_AFTER_DUMP: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
     }
 
@@ -1468,53 +1468,6 @@ pub(crate) mod tests {
         assert!(dump.merged);
         assert_eq!(ctime(tmp.as_file()), before);
         assert_eq!(tmp.as_file().metadata().unwrap().len(), size as u64);
-    }
-
-    #[test]
-    fn test_failed_diff_save_keeps_discarded_pages_rewritten_since() {
-        use vmm_sys_util::tempfile::TempFile;
-
-        use crate::vmm_config::machine_config::HugePageConfig;
-        use crate::vstate::memory::{Bytes, GuestMemoryExtension, anonymous};
-
-        let ps = host_page_size();
-        let size = mib_to_bytes(1);
-        let (_kvm, mut vm) = setup_vm();
-        let regions = anonymous(
-            [(GuestAddress(0), size)].into_iter(),
-            true,
-            HugePageConfig::None,
-        )
-        .unwrap();
-        vm.register_dram_memory_regions(regions).unwrap();
-        let mem = vm.guest_memory();
-        let tmp = TempFile::new().unwrap();
-        tmp.as_file().set_len(size as u64).unwrap();
-
-        // Page 1 is given back, then written again.
-        mem.discard_free_range(GuestAddress(ps as u64), ps).unwrap();
-        mem.write(&vec![2u8; ps], GuestAddress(ps as u64)).unwrap();
-        let save = || {
-            vm.snapshot_memory_to_file(
-                tmp.as_path(),
-                SnapshotType::Diff,
-                &[],
-                false,
-                Some(&mem.describe()),
-                false,
-                true,
-                &mut DumpStats::default(),
-            )
-        };
-
-        // The dump spends the dirty bits, then the save fails; the retry holes page 1 again.
-        FAIL_AFTER_DUMP.set(true);
-        save().unwrap_err();
-        save().unwrap();
-
-        let mut back = vec![0u8; ps];
-        std::os::unix::fs::FileExt::read_exact_at(tmp.as_file(), &mut back, ps as u64).unwrap();
-        assert_eq!(back, vec![2u8; ps]);
     }
 
     #[test]

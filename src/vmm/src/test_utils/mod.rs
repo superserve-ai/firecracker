@@ -69,11 +69,30 @@ pub fn arch_mem_raw(mem_size_bytes: usize) -> Vec<GuestRegionMmap> {
 }
 
 pub fn create_vmm(
+    kernel_image: Option<&str>,
+    is_diff: bool,
+    boot_microvm: bool,
+    pci_enabled: bool,
+    memory_hotplug_enabled: bool,
+) -> (Arc<Mutex<Vmm>>, EventManager) {
+    create_vmm_with(
+        kernel_image,
+        is_diff,
+        boot_microvm,
+        pci_enabled,
+        memory_hotplug_enabled,
+        |_| {},
+    )
+}
+
+/// [`create_vmm`], with `configure` applied to the resources before the build.
+pub fn create_vmm_with(
     _kernel_image: Option<&str>,
     is_diff: bool,
     boot_microvm: bool,
     pci_enabled: bool,
     memory_hotplug_enabled: bool,
+    configure: impl FnOnce(&mut VmResources),
 ) -> (Arc<Mutex<Vmm>>, EventManager) {
     let mut event_manager = EventManager::new().unwrap();
     let empty_seccomp_filters = get_empty_filters();
@@ -104,6 +123,7 @@ pub fn create_vmm(
             slot_size_mib: 128,
         });
     }
+    configure(&mut resources);
 
     let vmm = build_microvm_for_boot(
         &InstanceInfo::default(),
