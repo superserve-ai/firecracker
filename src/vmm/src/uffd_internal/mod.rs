@@ -248,7 +248,7 @@ fn elapsed_ns(since: Instant) -> u64 {
 
 /// Snapshot of [`Stats`] returned to external callers. Each field is a monotonic counter
 /// of events since the handler started, except `recorded_offsets`, which is the count of
-/// unique offsets currently held by the in-memory recorder (template-build mode only).
+/// unique offsets the recorder has written (zero when not recording).
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct StatsSnapshot {
     /// Count of guest page faults the handler resolved by copying a page from the
@@ -271,8 +271,8 @@ pub struct StatsSnapshot {
     /// Count of prefetcher copies that hit an unexpected error; each increment is paired
     /// with a `warn!` log entry.
     pub prefetch_failed: u64,
-    /// Number of unique page offsets the in-memory recorder is currently holding
-    /// (template-build mode only; zero otherwise).
+    /// Number of unique page offsets the recorder has written (zero when not
+    /// recording).
     pub recorded_offsets: u64,
     /// Nanoseconds the handler thread spent serving guest page faults, deferred and
     /// failed attempts included. Every vCPU waits on this one thread.
@@ -383,7 +383,8 @@ pub struct Config {
     pub base_path: Option<PathBuf>,
     /// Recorded page-access trace replayed as prefetch when present.
     pub access_log_path: Option<PathBuf>,
-    /// When set, the handler records each served page offset and suppresses prefetch.
+    /// When set, the handler records the file offset of each page a guest fault took, in
+    /// first-touch order. See [`Config::records_full_trace`].
     pub record_to: Option<PathBuf>,
     /// When true, an unexpected handler exit (error or panic, not a clean shutdown)
     /// aborts the Firecracker process instead of leaving the guest to hang on its next
@@ -411,6 +412,16 @@ pub struct Config {
     pub hole_huge_pages: bool,
     /// Serve the memory files while they are still being filled; see [`ChunkServer`].
     pub chunk_server: Option<ChunkServer>,
+}
+
+impl Config {
+    /// Recording with no trace to replay builds one, so it must see every first touch:
+    /// nothing that places pages ahead of the guest runs. With a trace, the restore runs
+    /// as configured and records only the faults it still takes, up to
+    /// [`RECORD_MISSES_MAX_PAGES`].
+    fn records_full_trace(&self) -> bool {
+        self.record_to.is_some() && self.access_log_path.is_none()
+    }
 }
 
 /// A chunk server fills the memory files while the guest runs. A fault on a chunk
@@ -660,10 +671,11 @@ pub fn setup(
         p.retain(mask);
     }
     let present = present.map(Arc::new);
-    // Recording registers everything so the trace sees every first touch. An
+    let full_trace = cfg.records_full_trace();
+    // A full trace registers everything so it sees every first touch. An
     // optimization only: if the scan fails, the restore registers whole regions.
     // A hole in a still-filling file may be data not fetched yet, not zeros.
-    let ranges = if cfg.skip_zero_holes && cfg.record_to.is_none() && cfg.chunk_server.is_none() {
+    let ranges = if cfg.skip_zero_holes && !full_trace && cfg.chunk_server.is_none() {
         let zero_src = cfg.base_path.as_deref().unwrap_or(&cfg.snapshot_path);
         let mapped = base.as_ref().unwrap_or(&overlay);
         let started = Instant::now();
@@ -710,11 +722,11 @@ pub fn setup(
         }
         _ => Vec::new(),
     };
-    // Recording suppresses pre-copy as it does prefetch: a pre-copied page never
-    // faults, so the trace would miss it. An optimization only: if the warmer cannot
-    // start, the guest still faults its pages in.
+    // A full trace suppresses pre-copy: a pre-copied page never faults, so the trace
+    // would miss it. An optimization only: if the warmer cannot start, the guest still
+    // faults its pages in.
     let npages = total_mem as usize / page_size;
-    let resident = match cfg.prefetch_resident && cfg.record_to.is_none() {
+    let resident = match cfg.prefetch_resident && !full_trace {
         true => read_resident_sidecar(&cfg.snapshot_path, page_size, npages),
         false => None,
     };
@@ -723,7 +735,7 @@ pub fn setup(
     // copy reads its cold overlay whole, which is what it is for.
     let warm_plan = match (resident, &present) {
         (Some(r), _) => Some((Arc::new(r), cfg.base_path.as_deref(), true)),
-        (None, Some(p)) if cfg.eager_overlay && cfg.record_to.is_none() => {
+        (None, Some(p)) if cfg.eager_overlay && !full_trace => {
             Some((Arc::clone(p), None, false))
         }
         _ => None,
@@ -767,10 +779,10 @@ pub fn setup(
         },
         _ => (None, None),
     };
-    // Recording keeps faults one page each so the trace holds only pages the guest
+    // A full trace keeps faults one page each so it holds only pages the guest
     // touched; a block no larger than a (huge) page has nothing around it to copy.
     let fault_around = match kib as usize * 1024 {
-        bytes if cfg.record_to.is_none() && bytes > page_size => bytes,
+        bytes if !full_trace && bytes > page_size => bytes,
         _ => 0,
     };
     let backing = Backing {
@@ -783,22 +795,21 @@ pub fn setup(
         local,
     };
 
-    // Recording disables prefetch so the captured trace reflects guest-driven access
-    // order instead of pages pulled in by the prefetcher.
-    let mut prefetch_offsets = if cfg.record_to.is_some() {
-        Vec::new()
-    } else {
-        cfg.access_log_path
-            .as_deref()
-            .map(|p| load_prefetch_offsets(p, page_size))
-            .unwrap_or_default()
-    };
+    let mut prefetch_offsets = cfg
+        .access_log_path
+        .as_deref()
+        .map(|p| load_prefetch_offsets(p, page_size))
+        .unwrap_or_default();
     // A copy into an unregistered page fails, and prefetch logs each failure.
     if let Some(r) = &ranges {
         prefetch_offsets.retain(|&off| in_ranges(r, off));
     }
     let recorder = match cfg.record_to.as_deref() {
-        Some(path) => Some(Recorder::create(path).map_err(InternalUffdError::OpenRecorder)?),
+        Some(path) => {
+            // A full trace stays unbounded: a template's trace is all of its boot.
+            let max = if full_trace { usize::MAX } else { RECORD_MISSES_MAX_PAGES };
+            Some(Recorder::create(path, max).map_err(InternalUffdError::OpenRecorder)?)
+        }
         None => None,
     };
 
@@ -2814,8 +2825,12 @@ fn unregister_range(uffd: &Uffd, start: *mut libc::c_void, end: *mut libc::c_voi
     }
 }
 
+/// Most pages a restore replaying a trace records: what a supervisor merges into that
+/// trace, so recording stops costing anything once the guest is past its wake.
+const RECORD_MISSES_MAX_PAGES: usize = 128 << 10;
+
 /// Records each unique page-fault offset in first-touch order by appending a line to
-/// the target file as each new offset is observed.
+/// the target file as each new offset is observed, up to `max` offsets.
 ///
 /// The file is opened up front and held for the recorder's lifetime; the kernel page
 /// cache absorbs the per-fault writes and the periodic dirty-pages writeback eventually
@@ -2827,20 +2842,28 @@ fn unregister_range(uffd: &Uffd, start: *mut libc::c_void, end: *mut libc::c_voi
 struct Recorder {
     seen: HashSet<u64>,
     file: std::fs::File,
+    max: usize,
 }
 
 impl Recorder {
-    fn create(path: &Path) -> std::io::Result<Self> {
+    fn create(path: &Path, max: usize) -> std::io::Result<Self> {
         Ok(Self {
             seen: HashSet::new(),
             file: std::fs::File::create(path)?,
+            max,
         })
     }
 
     /// Returns true when `offset` was newly inserted (and a line was appended), false
-    /// when it was already present.
+    /// when it was already present or the recorder is full.
     fn record(&mut self, offset: u64) -> bool {
+        if self.seen.len() >= self.max {
+            return false;
+        }
         if self.seen.insert(offset) {
+            if self.seen.len() == self.max {
+                log::info!("uffd-internal: recorder full at {} pages; recording stops", self.max);
+            }
             // Best-effort write: a failed append degrades prefetch coverage on the
             // next restore but is not a VM-correctness concern.
             let _ = writeln!(self.file, "{offset}");
@@ -4756,7 +4779,7 @@ mod tests {
     fn recorder_writes_one_line_per_unique_offset_in_first_touch_order() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.log");
-        let mut r = Recorder::create(&path).unwrap();
+        let mut r = Recorder::create(&path, usize::MAX).unwrap();
         assert!(r.record(4096));
         assert!(r.record(8192));
         assert!(!r.record(4096));
@@ -4771,7 +4794,7 @@ mod tests {
 
     #[test]
     fn recorder_create_fails_on_unwritable_path() {
-        Recorder::create(Path::new("/nonexistent/dir/access.log")).unwrap_err();
+        Recorder::create(Path::new("/nonexistent/dir/access.log"), usize::MAX).unwrap_err();
     }
 
     #[test]
@@ -4814,7 +4837,7 @@ mod tests {
         }];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.log");
-        let mut rec = Recorder::create(&path).unwrap();
+        let mut rec = Recorder::create(&path, usize::MAX).unwrap();
         let stats = Stats::default();
         // Fault at virt 0x1000_1000 → page-aligned to itself → in-region offset 0x1000
         // → file offset 0x2000 + 0x1000 = 0x3000.
@@ -4829,7 +4852,7 @@ mod tests {
     fn record_fault_drops_addr_outside_any_region() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.log");
-        let mut rec = Recorder::create(&path).unwrap();
+        let mut rec = Recorder::create(&path, usize::MAX).unwrap();
         let stats = Stats::default();
         record_fault(Some(&mut rec), &[], 4096, 0x1000, &stats);
         drop(rec);
@@ -4849,12 +4872,121 @@ mod tests {
         }];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.log");
-        let mut rec = Recorder::create(&path).unwrap();
+        let mut rec = Recorder::create(&path, usize::MAX).unwrap();
         let stats = Stats::default();
         record_fault(Some(&mut rec), &mappings, 4096, 0x1000_0000, &stats);
         record_fault(Some(&mut rec), &mappings, 4096, 0x1000_0000, &stats);
         record_fault(Some(&mut rec), &mappings, 4096, 0x1000_1000, &stats);
         assert_eq!(stats.recorded_offsets.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn recorder_stops_at_its_page_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rec");
+        let mut r = Recorder::create(&path, 2).unwrap();
+        assert!(r.record(0));
+        assert!(!r.record(0));
+        assert!(r.record(4096));
+        assert!(!r.record(8192), "full");
+        assert!(!r.record(0));
+        drop(r);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "0\n4096\n");
+    }
+
+    #[test]
+    fn only_a_recorder_without_a_trace_to_replay_takes_a_full_trace() {
+        let (log, rec) = (Some(Path::new("/access.log")), Some(Path::new("/rec")));
+        let cfg = |log, rec| config_from_paths(Path::new("/mem"), None, log, rec, false, true, true, 16, true);
+        assert!(cfg(None, rec).records_full_trace());
+        assert!(!cfg(log, rec).records_full_trace());
+        assert!(!cfg(log, None).records_full_trace());
+        assert!(!cfg(None, None).records_full_trace());
+    }
+
+    /// Restores a guest of two [`SKIP_ZERO_BLOCK`]s through [`setup`] with fault-around
+    /// and zero-hole skipping requested, recording to a file and replaying `access_log`
+    /// when given. The first block holds data, the second is a hole. Touches `touch`
+    /// (page indices) in order once the prefetch is done, and returns the recorded
+    /// trace and the handler's counters; None without userfaultfd.
+    fn record_restore(access_log: Option<&[usize]>, touch: &[usize]) -> Option<(String, StatsSnapshot)> {
+        let ps = 4096usize;
+        let block = SKIP_ZERO_BLOCK as usize;
+        if let Err(e) = UffdBuilder::new().user_mode_only(true).create() {
+            eprintln!("skipping record test: userfaultfd unavailable: {e:?}");
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mem_path = dir.path().join("mem");
+        let data: Vec<u8> = (0..block / ps).flat_map(|pg| vec![(pg % 251) as u8 + 1; ps]).collect();
+        sparse_file(&mem_path, 2 * block as u64, &[]);
+        std::fs::OpenOptions::new().write(true).open(&mem_path).unwrap().write_all(&data).unwrap();
+        let log_path = dir.path().join("access.log");
+        if let Some(pages) = access_log {
+            let lines: String = pages.iter().map(|pg| format!("{}\n", pg * ps)).collect();
+            std::fs::write(&log_path, lines).unwrap();
+        }
+        let rec_path = dir.path().join("rec");
+        let cfg = config_from_paths(
+            &mem_path,
+            None,
+            access_log.map(|_| log_path.as_path()),
+            Some(&rec_path),
+            false,
+            false,
+            true,
+            16,
+            false,
+        );
+        let state = GuestMemoryState {
+            regions: vec![memory::GuestMemoryRegionState {
+                base_address: 0,
+                size: 2 * block,
+                region_type: memory::GuestRegionType::Dram,
+                plugged: vec![true],
+            }],
+        };
+        let (guest, _uffd, handler) =
+            setup(cfg, &state, None, false, HugePageConfig::None, Arc::new(Vec::new())).unwrap();
+        let want = access_log.map_or(0, |p| p.len() as u64);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while handler.stats().prefetch_served < want {
+            assert!(Instant::now() < deadline, "prefetch did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let base = guest[0].as_ptr();
+        for &pg in touch {
+            let want = if pg < block / ps { (pg % 251) as u8 + 1 } else { 0 };
+            // SAFETY: the page lies within guest memory; the handler or kernel fills it.
+            assert_eq!(unsafe { ptr::read_volatile(base.add(pg * ps)) }, want, "page {pg}");
+        }
+        // Counters move after the copy that wakes the reader; a drain waits them out.
+        handler.drain_pending().unwrap();
+        let stats = handler.stats();
+        drop(handler);
+        Some((std::fs::read_to_string(&rec_path).unwrap(), stats))
+    }
+
+    #[test]
+    fn recording_without_a_trace_still_records_every_first_touch() {
+        // The trace's first recording: fault-around and zero-hole skipping stay off,
+        // so every page touched faults, the hole included, and is recorded once.
+        let hole = SKIP_ZERO_BLOCK as usize / 4096 + 3;
+        let Some((rec, st)) = record_restore(None, &[9, 10, 9, hole]) else { return };
+        assert_eq!(rec, format!("{}\n{}\n{}\n", 9 * 4096, 10 * 4096, hole * 4096));
+        assert_eq!(st.recorded_offsets, 3);
+        assert_eq!((st.faults_served, st.fault_around_pages, st.prefetch_served), (3, 0, 0));
+    }
+
+    #[test]
+    fn recording_beside_a_trace_records_only_the_pages_the_restore_missed() {
+        // Prefetched pages, fault-around neighbours and zero holes never fault, so
+        // only page 9, the one fault the guest took, is recorded.
+        let hole = SKIP_ZERO_BLOCK as usize / 4096 + 3;
+        let Some((rec, st)) = record_restore(Some(&[0, 1]), &[0, 1, 9, 10, 8, hole]) else { return };
+        assert_eq!(rec, format!("{}\n", 9 * 4096));
+        assert_eq!(st.recorded_offsets, 1);
+        assert_eq!((st.faults_served, st.fault_around_pages, st.prefetch_served), (1, 3, 2));
     }
 
     /// An anonymous mapping of `total` bytes and its handler mapping, as guest memory.

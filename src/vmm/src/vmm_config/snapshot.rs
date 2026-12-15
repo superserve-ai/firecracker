@@ -238,10 +238,11 @@ pub struct MemBackendConfig {
     /// `UffdInternal` with `skip_zero_holes` and dirty tracking; ignored otherwise.
     #[serde(default)]
     pub hole_huge_pages: bool,
-    /// If set, the internal UFFD handler will write each served page offset to this path
-    /// (template-build recording mode). Only meaningful for `UffdInternal`; ignored
-    /// otherwise. When present, prefetch is disabled so the captured trace reflects the
-    /// guest's natural access pattern.
+    /// If set, the internal UFFD handler writes the file offset of each page a guest
+    /// fault took to this path. Only meaningful for `UffdInternal`; ignored otherwise.
+    /// Without `access_log_path`, prefetch, pre-copy, fault-around and zero-hole
+    /// skipping are off so the trace sees every first touch; with it, they run as
+    /// configured and only the pages they miss are recorded, up to 128 Ki pages.
     #[serde(default)]
     pub record_to: Option<PathBuf>,
     /// Serve guest memory while its files are still being filled: a page whose chunk
