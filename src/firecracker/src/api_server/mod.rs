@@ -58,6 +58,7 @@ use vmm_sys_util::eventfd::EventFd;
 /// record-misses: `mem_backend.record_to` beside an `access_log_path` keeps prefetch,
 /// pre-copy, fault-around and zero-hole skipping as requested and records only the
 /// pages the guest still faults, up to 128 Ki pages.
+/// fault-fetch-workers: `LoadSnapshot` accepts `mem_backend.fault_fetch_workers`, likewise.
 /// snapshot-compat-N: this build reads exactly the snapshots another build with the same N
 /// writes. Bump N on any change to what a snapshot contains or how it is read.
 pub(crate) const CAPABILITIES: &[&str] = &[
@@ -78,6 +79,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "snapshot-skip-fsync",
     "chunk-server",
     "record-misses",
+    "fault-fetch-workers",
     "snapshot-compat-1",
 ];
 

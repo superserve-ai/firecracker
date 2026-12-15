@@ -1319,6 +1319,7 @@ mod tests {
                     skip_zero_holes: false,
                     fault_around_kib: 0,
                     prefetch_resident: false,
+                    fault_fetch_workers: 0,
                     transparent_huge_pages: false,
                     hole_huge_pages: false,
                     backend_path: PathBuf::new(),
