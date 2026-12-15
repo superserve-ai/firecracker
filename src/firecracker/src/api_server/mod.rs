@@ -55,6 +55,9 @@ use vmm_sys_util::eventfd::EventFd;
 /// snapshot-skip-fsync: `CreateSnapshot` accepts `skip_fsync`, likewise.
 /// chunk-server: `LoadSnapshot` accepts `mem_backend.chunk_server`, likewise; a fetch
 /// that times out exits Firecracker with code 71.
+/// record-misses: `mem_backend.record_to` beside an `access_log_path` keeps prefetch,
+/// pre-copy, fault-around and zero-hole skipping as requested and records only the
+/// pages the guest still faults, up to 128 Ki pages.
 /// snapshot-compat-N: this build reads exactly the snapshots another build with the same N
 /// writes. Bump N on any change to what a snapshot contains or how it is read.
 pub(crate) const CAPABILITIES: &[&str] = &[
@@ -74,6 +77,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "sparse-full-snapshot",
     "snapshot-skip-fsync",
     "chunk-server",
+    "record-misses",
     "snapshot-compat-1",
 ];
 
@@ -311,6 +315,12 @@ mod tests {
             .collect();
         assert_eq!(markers.len(), 1);
         assert!(markers[0] > 0);
+    }
+
+    #[test]
+    fn test_record_misses_capability() {
+        // A supervisor only records beside a prefetch when this is advertised.
+        assert!(CAPABILITIES.contains(&"record-misses"));
     }
 
     #[test]

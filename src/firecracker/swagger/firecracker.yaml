@@ -1545,9 +1545,13 @@ definitions:
           capability in `firecracker --version`.
       record_to:
         type: string
-        description: Optional path the in-process UFFD handler writes each served
-          page offset to (template-build mode). Only meaningful when backend_type
-          is UffdInternal; ignored otherwise. When present, prefetch is suppressed.
+        description: Optional path the in-process UFFD handler writes the offset
+          of each page a guest fault took to. Only meaningful when backend_type
+          is UffdInternal; ignored otherwise. Without access_log_path, prefetch,
+          pre-copy, fault-around and zero-hole skipping are suppressed so every
+          first touch is recorded; with it, they run as requested and only the
+          pages they miss are recorded, up to 131072 pages. Support for the
+          latter is advertised by the record-misses capability.
       abort_on_handler_death:
         type: boolean
         default: false
