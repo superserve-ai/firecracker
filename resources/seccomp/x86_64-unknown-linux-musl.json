@@ -469,6 +469,19 @@
             },
             {
                 "syscall": "ioctl",
+                "comment": "Used by the in-process UFFD handler to wake a fault whose copy found the page already there or the range unregistered.",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 2148575746,
+                        "comment": "UFFDIO_WAKE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
                 "args": [
                     {
                         "index": 1,

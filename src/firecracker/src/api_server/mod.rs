@@ -50,6 +50,8 @@ use vmm_sys_util::eventfd::EventFd;
 /// `LoadSnapshot` accepts `mem_backend.transparent_huge_pages`, likewise.
 /// balloon-free-page-snapshot: snapshots preserve balloon-reported zero pages as sparse
 /// extents, including across incremental snapshots.
+/// balloon-free-page-dirty-discards: a diff snapshot zero-checks only the balloon-discarded
+/// pages the guest dirtied since the last snapshot, so reporting costs nothing when idle.
 /// sparse-full-snapshot: `CreateSnapshot` accepts the `SparseFull` snapshot type.
 /// hole-huge-pages: `LoadSnapshot` accepts `mem_backend.hole_huge_pages`, likewise.
 /// snapshot-skip-fsync: `CreateSnapshot` accepts `skip_fsync`, likewise.
@@ -75,6 +77,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "transparent-huge-pages",
     "hole-huge-pages",
     "balloon-free-page-snapshot",
+    "balloon-free-page-dirty-discards",
     "sparse-full-snapshot",
     "snapshot-skip-fsync",
     "chunk-server",
@@ -317,6 +320,12 @@ mod tests {
             .collect();
         assert_eq!(markers.len(), 1);
         assert!(markers[0] > 0);
+    }
+
+    #[test]
+    fn test_free_page_dirty_discards_capability() {
+        // A supervisor only turns free page reporting on when this is advertised.
+        assert!(CAPABILITIES.contains(&"balloon-free-page-dirty-discards"));
     }
 
     #[test]
