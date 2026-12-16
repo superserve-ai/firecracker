@@ -2580,11 +2580,16 @@ fn serve_pagefault(
         {
             ServeOutcome::Deferred
         }
+        // A failed copy wakes nobody: wake the faulting thread so it retries
+        // against the page now there, or the range now unregistered.
         Err(CopyError::Failed(libc::EEXIST)) => {
-            // Page already populated by another fault on the same address.
+            wake_page(uffd, dst, page_size);
             ServeOutcome::Served
         }
-        Err(CopyError::Failed(libc::ENOENT)) => ServeOutcome::Unregistered,
+        Err(CopyError::Failed(libc::ENOENT)) => {
+            wake_page(uffd, dst, page_size);
+            ServeOutcome::Unregistered
+        }
         Err(e) => {
             log::error!("uffd-internal: UFFDIO_COPY failed at {page_addr:#x}: {e:?}");
             ServeOutcome::FailedTransient
@@ -2987,6 +2992,12 @@ impl ChunkClient {
         if let Some(why) = lost {
             self.disconnect(&why);
         }
+    }
+}
+
+fn wake_page(uffd: &Uffd, page: *mut libc::c_void, page_size: usize) {
+    if let Err(e) = uffd.wake(page, page_size) {
+        log::debug!("uffd-internal: UFFDIO_WAKE at {page:?} failed: {e:?}");
     }
 }
 
