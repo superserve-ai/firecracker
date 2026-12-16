@@ -260,19 +260,19 @@ jobs:
           sudo apt-get install -y gdb >/dev/null 2>&1 || true
           sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test -p vmm --lib --no-run
           T=uffd_internal::tests::discards_and_drains_racing_fetched_faults_never_resurrect_snapshot_data
-          for i in $(seq 1 10); do
-            echo "=== run $i"
-            sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test -p vmm --lib -- --test-threads=1 --exact $T > /tmp/t.out 2>&1 &
-            P=$!; n=0
-            while kill -0 $P 2>/dev/null && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done
-            if kill -0 $P 2>/dev/null; then
-              echo "HUNG on run $i"
+          sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test -p vmm --lib -- --test-threads=1 --exact $T > /tmp/t.out 2>&1 &
+          P=$!; n=0
+          while kill -0 $P 2>/dev/null && [ $n -lt 600 ]; do
+            sleep 1; n=$((n+1))
+            if [ $n = 45 ] || [ $n = 46 ] || [ $n = 90 ]; then
               B=$(pgrep -f 'deps/vmm-.*discards_and_drains' | head -1)
-              sudo ./tools/debug-hang.sh $B
-              sudo kill -9 $B; wait $P; exit 1
+              echo "=== t=${n}s"
+              for t in /proc/$B/task/*; do echo "== $(cat $t/comm) $(sudo awk '{print $3}' $t/stat) wchan=$(sudo cat $t/wchan) syscall=$(sudo cut -d' ' -f1,2 $t/syscall)"; sudo cat $t/stack | head -6; done
+              sudo gdb -p $B -batch -ex 'thread apply all -s -q frame apply all -s -q p/x mem + pg*4096' 2>/dev/null | grep -E '^\$'
             fi
-            wait $P; echo "rc=$? ${n}s"
           done
+          if kill -0 $P 2>/dev/null; then echo "STILL RUNNING after ${n}s"; tail -5 /tmp/t.out; exit 1; fi
+          wait $P; echo "FINISHED rc=$? after ${n}s"; tail -5 /tmp/t.out
 
 
   candidate-profile:
