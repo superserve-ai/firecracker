@@ -255,13 +255,25 @@ jobs:
       - name: Release provenance checks
         run: ./tools/test-verify-release-provenance.sh
 
-      - name: Tests
+      - name: Debug fetch-worker hang
         run: |
-          sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test --workspace --no-fail-fast -- \
-            --test-threads=1 \
-            --skip test_fingerprint_dump_command \
-            --skip test_build_microvm \
-            --skip test_build_and_boot_microvm
+          sudo apt-get install -y gdb >/dev/null 2>&1 || true
+          sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test -p vmm --lib --no-run
+          T=uffd_internal::tests::discards_and_drains_racing_fetched_faults_never_resurrect_snapshot_data
+          for i in $(seq 1 10); do
+            echo "=== run $i"
+            sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test -p vmm --lib -- --test-threads=1 --exact $T > /tmp/t.out 2>&1 &
+            P=$!; n=0
+            while kill -0 $P 2>/dev/null && [ $n -lt 60 ]; do sleep 1; n=$((n+1)); done
+            if kill -0 $P 2>/dev/null; then
+              echo "HUNG on run $i"
+              B=$(pgrep -f 'deps/vmm-.*discards_and_drains' | head -1)
+              sudo gdb -p $B -batch -ex 'thread apply all bt 25' 2>&1 | grep -vE '^\[New LWP|^Reading|^Downloading' | head -400
+              for t in /proc/$B/task/*; do echo "== $(cat $t/comm) $(sudo cat $t/wchan)"; done
+              sudo kill -9 $B; wait $P; exit 1
+            fi
+            wait $P; echo "rc=$? ${n}s"
+          done
 
 
   candidate-profile:
