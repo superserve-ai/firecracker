@@ -260,7 +260,7 @@ jobs:
           sudo apt-get install -y gdb >/dev/null 2>&1 || true
           sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test -p vmm --lib --no-run
           T=uffd_internal::tests::discards_and_drains_racing_fetched_faults_never_resurrect_snapshot_data
-          for r in $(seq 1 15); do
+          for r in $(seq 1 30); do
           sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test -p vmm --lib -- --test-threads=1 --exact $T > /tmp/t.out 2>&1 &
           P=$!; n=0; stalled=0
           while kill -0 $P 2>/dev/null && [ $n -lt 600 ]; do
@@ -275,7 +275,7 @@ jobs:
           done
           if kill -0 $P 2>/dev/null; then echo "STILL RUNNING after ${n}s (run $r)"; exit 1; fi
           wait $P; rc=$?; echo "run $r FINISHED rc=$rc after ${n}s"
-          [ $stalled = 1 ] && exit 0
+          [ $stalled = 1 ] && exit 1
           done
 
 
