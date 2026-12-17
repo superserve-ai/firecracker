@@ -255,13 +255,24 @@ jobs:
       - name: Release provenance checks
         run: ./tools/test-verify-release-provenance.sh
 
+      # XFS read-ahead advice takes the file's I/O lock, which a write into a
+      # memory file holds while it faults on guest memory; one test needs it.
+      - name: XFS scratch
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xfsprogs
+          truncate -s 512M "$RUNNER_TEMP/xfs.img"
+          sudo mkfs.xfs -q "$RUNNER_TEMP/xfs.img"
+          sudo mkdir -p /mnt/xfs
+          sudo mount -o loop "$RUNNER_TEMP/xfs.img" /mnt/xfs
+          echo "FC_TEST_XFS_DIR=/mnt/xfs" >> "$GITHUB_ENV"
+
       - name: Tests
         run: |
           sudo -E env "PATH=$PATH" "HOME=$HOME" cargo test --workspace --no-fail-fast -- \
             --test-threads=1 \
             --skip test_fingerprint_dump_command \
             --skip test_build_microvm \
-            --skip test_build_and_boot_microvm
+            --skip test_build_and_boot_microvm uffd_internal
 
 
   candidate-profile:

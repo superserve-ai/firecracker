@@ -6337,6 +6337,37 @@ mod tests {
     }
 
     #[test]
+    fn a_write_into_the_served_file_completes_on_xfs() {
+        use std::os::unix::fs::FileExt;
+        let Some(xfs) = std::env::var_os("FC_TEST_XFS_DIR") else {
+            eprintln!("skipping: FC_TEST_XFS_DIR unset");
+            return;
+        };
+        let npages = 4096;
+        let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+        let dir = tempfile::tempdir_in(&xfs).unwrap();
+        let (path, _) = golden_file(dir.path(), "mem.diff", npages, 5, None);
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: 4096,
+            fault_around: 64 << 10,
+            wp: false,
+            local: None,
+            read_ahead: Some(ReadAhead::new(1 << 20)),
+        };
+        let _handler = Running::with_fetcher(&uffd, &mappings, backing, None);
+        let (memu, (done, wrote)) = (mem as usize, mpsc::channel());
+        thread::spawn(move || {
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let guest = unsafe { std::slice::from_raw_parts(memu as *const u8, npages * 4096) };
+            let _ = done.send(file.write_all_at(guest, 0).is_ok());
+        });
+        assert_eq!(wrote.recv_timeout(Duration::from_secs(30)), Ok(true), "the write is stuck");
+    }
+
+    #[test]
     fn read_ahead_tracks_streams_side_by_side_and_replaces_the_oldest() {
         let block = 64u64 << 10;
         let ra = ReadAhead::new(1 << 20);
