@@ -145,11 +145,13 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
                 skip_zero_holes: false,
                 fault_around_kib: 0,
                 prefetch_resident: false,
+                fault_fetch_workers: 0,
                 transparent_huge_pages: false,
                 hole_huge_pages: false,
                 base_path: None,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             }
         }
     };
@@ -298,6 +300,24 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_put_snapshot_create_skip_fsync() {
+        let create = |extra: &str| {
+            let body = format!(r#"{{"snapshot_path": "foo", "mem_file_path": "bar"{extra}}}"#);
+            parse_put_snapshot(&Body::new(body), Some("create")).map(|parsed| {
+                match vmm_action_from_request(parsed) {
+                    VmmAction::CreateSnapshot(cfg) => cfg.skip_fsync,
+                    _ => panic!("expected CreateSnapshot"),
+                }
+            })
+        };
+        assert!(!create("").unwrap());
+        assert!(!create(r#", "skip_fsync": false"#).unwrap());
+        assert!(create(r#", "skip_fsync": true"#).unwrap());
+        create(r#", "skip_fsync": "yes""#).unwrap_err();
+        create(r#", "skip_fsync": null"#).unwrap_err();
+    }
+
+    #[test]
     fn test_parse_put_snapshot() {
         use std::path::PathBuf;
 
@@ -317,6 +337,7 @@ mod tests {
             expected_session_id: None,
             expected_generation: None,
             record_resident: false,
+            skip_fsync: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -336,6 +357,7 @@ mod tests {
             expected_session_id: None,
             expected_generation: None,
             record_resident: false,
+            skip_fsync: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -366,10 +388,12 @@ mod tests {
                 skip_zero_holes: false,
                 fault_around_kib: 0,
                 prefetch_resident: false,
+                fault_fetch_workers: 0,
                 transparent_huge_pages: false,
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -410,10 +434,12 @@ mod tests {
                 skip_zero_holes: false,
                 fault_around_kib: 0,
                 prefetch_resident: false,
+                fault_fetch_workers: 0,
                 transparent_huge_pages: false,
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: true,
             resume_vm: false,
@@ -455,10 +481,12 @@ mod tests {
                 skip_zero_holes: false,
                 fault_around_kib: 0,
                 prefetch_resident: false,
+                fault_fetch_workers: 0,
                 transparent_huge_pages: false,
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -505,10 +533,12 @@ mod tests {
                 skip_zero_holes: false,
                 fault_around_kib: 0,
                 prefetch_resident: false,
+                fault_fetch_workers: 0,
                 transparent_huge_pages: false,
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -549,10 +579,12 @@ mod tests {
                 skip_zero_holes: false,
                 fault_around_kib: 0,
                 prefetch_resident: false,
+                fault_fetch_workers: 0,
                 transparent_huge_pages: false,
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: true,

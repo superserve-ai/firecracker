@@ -1525,6 +1525,15 @@ definitions:
           guest. Only meaningful when backend_type is UffdInternal; ignored otherwise
           or when the side-car is missing or does not match. Support is advertised by
           the resident-prefetch capability in `firecracker --version`.
+      fault_fetch_workers:
+        type: integer
+        default: 0
+        description: Threads that read a cold page fault's source into the page cache
+          in parallel, so faults from several vCPUs wait on the disk together rather
+          than in turn; the handler still installs every page itself. 0 reads on the
+          handler thread; at most 64. Only meaningful when backend_type is
+          UffdInternal; ignored otherwise and when recording. Support is advertised by
+          the fault-fetch-workers capability in `firecracker --version`.
       transparent_huge_pages:
         type: boolean
         default: false
@@ -1545,9 +1554,13 @@ definitions:
           capability in `firecracker --version`.
       record_to:
         type: string
-        description: Optional path the in-process UFFD handler writes each served
-          page offset to (template-build mode). Only meaningful when backend_type
-          is UffdInternal; ignored otherwise. When present, prefetch is suppressed.
+        description: Optional path the in-process UFFD handler writes the offset
+          of each page a guest fault took to. Only meaningful when backend_type
+          is UffdInternal; ignored otherwise. Without access_log_path, prefetch,
+          pre-copy, fault-around and zero-hole skipping are suppressed so every
+          first touch is recorded; with it, they run as requested and only the
+          pages they miss are recorded, up to 131072 pages. Support for the
+          latter is advertised by the record-misses capability.
       abort_on_handler_death:
         type: boolean
         default: false
@@ -1555,6 +1568,30 @@ definitions:
           Firecracker instead of leaving the guest to freeze on its next page
           fault. Only meaningful when backend_type is UffdInternal; ignored
           otherwise.
+      chunk_server:
+        $ref: "#/definitions/ChunkServer"
+
+  ChunkServer:
+    type: object
+    description: Serves guest memory while its files are still being filled. A memory
+      file with a <file>.local side-car (little-endian u64 words, one bit per chunk,
+      set when the chunk is local) is served only where its bit is set; a fault
+      elsewhere waits while the handler asks the server for the chunk over the socket,
+      which answers once the chunk is local. A chunk not answered within 30 s exits
+      Firecracker with code 71 when abort_on_handler_death is set. Only meaningful
+      when backend_type is UffdInternal. Support is advertised by the chunk-server
+      capability in `firecracker --version`.
+    required:
+      - socket_path
+      - chunk_size
+    properties:
+      socket_path:
+        type: string
+        description: Unix stream socket the chunk server listens on.
+      chunk_size:
+        type: integer
+        format: int64
+        description: Chunk size in bytes, a multiple of the guest page size.
 
   Metrics:
     type: object
@@ -1744,6 +1781,16 @@ definitions:
           memory file pages guest memory holds, for a later restore to prefetch with
           mem_backend.prefetch_resident. Best effort, and not synced. Support is
           advertised by the resident-prefetch capability in `firecracker --version`.
+      skip_fsync:
+        type: boolean
+        default: false
+        description: When true, return without fsyncing the memory file, its
+          presence side-car (mem_file_path.presence) or the vmstate file. Everything is
+          written and write errors still fail the request, but these outputs survive
+          only a process exit, not a host crash, until the caller syncs them (and their
+          directory). Disk state stays durable as before - drives are flushed, and the
+          block map side-car and block delta files are synced. Support is advertised by
+          the snapshot-skip-fsync capability in `firecracker --version`.
 
   NetworkOverride:
     type: object
@@ -2007,6 +2054,102 @@ definitions:
         format: int64
         description: Pages a resident pre-copy left to the guest's faults because
           their file pages were not in the page cache.
+      fault_us:
+        type: array
+        items:
+          type: integer
+          format: int64
+        description: Page-fault services by time taken, 12 buckets. The first counts
+          those under 4 microseconds, each later one twice the span of the one before,
+          and the last 4096 microseconds and up.
+      faults_cold:
+        type: integer
+        format: int64
+        description: Of the faults sampled for residency, those whose source was not
+          wholly in the page cache when the handler took them up. One fault in 16 is
+          sampled, or every fault with fault_fetch_workers set, when the cold ones that
+          waited on a fetch count in faults_fetched instead.
+      cold_ns:
+        type: integer
+        format: int64
+        description: Nanoseconds spent serving the cold faults.
+      cold_us:
+        type: array
+        items:
+          type: integer
+          format: int64
+        description: The cold faults by time taken, bucketed as fault_us.
+      faults_hot:
+        type: integer
+        format: int64
+        description: Of the faults sampled for residency, those whose source was in
+          the page cache.
+      hot_ns:
+        type: integer
+        format: int64
+        description: Nanoseconds spent serving the hot faults.
+      hot_us:
+        type: array
+        items:
+          type: integer
+          format: int64
+        description: The hot faults by time taken, bucketed as fault_us.
+      prefetch_ns:
+        type: integer
+        format: int64
+        description: Nanoseconds the handler spent on access-log prefetch, which a
+          fault arriving meanwhile waits behind.
+      precopy_ns:
+        type: integer
+        format: int64
+        description: Nanoseconds the handler spent installing pre-copied chunks.
+      poll_wakes:
+        type: integer
+        format: int64
+        description: Handler wake-ups that read at least one event.
+      events_per_wake:
+        type: array
+        items:
+          type: integer
+          format: int64
+        description: Those wake-ups by events read, 8 buckets. Bucket i counts up to
+          2^i events, the last the rest.
+      events_per_wake_max:
+        type: integer
+        format: int64
+        description: Most events read in one wake-up.
+      faults_unregistered:
+        type: integer
+        format: int64
+        description: Faults whose range a remove event unregistered before they were
+          served; the unregister woke them, so they needed no copy.
+      fetches:
+        type: integer
+        format: int64
+        description: Cold runs the fault fetch workers read into the page cache.
+      faults_fetched:
+        type: integer
+        format: int64
+        description: Faults that waited on a fetch, those sharing another fault's
+          included.
+      fetch_ns:
+        type: integer
+        format: int64
+        description: Nanoseconds from queueing each fetch to its landing, summed.
+      fetch_us:
+        type: array
+        items:
+          type: integer
+          format: int64
+        description: The fetches by time to land, bucketed as fault_us.
+      fetch_full:
+        type: integer
+        format: int64
+        description: Cold faults served inline because the fetch limit was reached.
+      fetch_expired:
+        type: integer
+        format: int64
+        description: Faults served inline because their fetch had not landed in time.
 
   MemoryHotplugStatus:
     type: object

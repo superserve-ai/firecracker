@@ -1204,6 +1204,7 @@ mod tests {
                 expected_session_id: None,
                 expected_generation: None,
                 record_resident: false,
+                skip_fsync: false,
             },
         )));
         #[cfg(target_arch = "x86_64")]
@@ -1318,11 +1319,13 @@ mod tests {
                     skip_zero_holes: false,
                     fault_around_kib: 0,
                     prefetch_resident: false,
+                    fault_fetch_workers: 0,
                     transparent_huge_pages: false,
                     hole_huge_pages: false,
                     backend_path: PathBuf::new(),
                     access_log_path: None,
                     record_to: None,
+                    chunk_server: None,
                 },
                 track_dirty_pages: false,
                 resume_vm: false,

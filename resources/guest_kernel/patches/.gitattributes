@@ -1,0 +1,2 @@
+# Unified-diff context starts with a space, including before kernel indentation.
+*.patch whitespace=-blank-at-eol,-space-before-tab

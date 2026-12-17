@@ -251,8 +251,9 @@ impl<'a> GuestMemorySlot<'a> {
     /// two can't drift).
     ///
     /// With `zero_skip`, an all-zero page in a zero-base sub-slot is neither written nor
-    /// recorded: it still reads as the zero hole it was restored from. An all-zero page of
-    /// the guest `discarded` ranges is not written either; the caller has holed those.
+    /// recorded: it still reads as the zero hole it was restored from. A dirty page of the
+    /// guest `discarded` ranges is written only if it no longer reads zero; the caller has
+    /// holed those ranges.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dump_dirty<T: WriteVolatile + std::io::Seek>(
         &self,
@@ -294,16 +295,14 @@ impl<'a> GuestMemorySlot<'a> {
                     break;
                 }
 
-                // Balloon discards need not set a dirty bit. After the caller punches the
-                // candidate, its current contents are authoritative even for unlogged slots.
-                let write_page = if !discarded.is_empty()
-                    && in_ranges(discarded, self.guest_addr.raw_value() + page_offset as u64)
-                {
-                    !self.zero_page(page_offset, page_size)
-                } else {
-                    (is_kvm_page_dirty || is_firecracker_page_dirty)
-                        && !(zero_skip && self.hole_zero_page(page_offset, page_size))
-                };
+                // A discarded page reads zero until written and every write sets a dirty bit,
+                // so only a dirty one is read: rewritten since the discard, it overrides the hole.
+                let write_page = (is_kvm_page_dirty || is_firecracker_page_dirty)
+                    && if in_ranges(discarded, self.guest_addr.raw_value() + page_offset as u64) {
+                        !self.zero_page(page_offset, page_size)
+                    } else {
+                        !(zero_skip && self.hole_zero_page(page_offset, page_size))
+                    };
                 if write_page {
                     let file_page = base_page + (i * 64) + j;
                     dumped_pages[file_page >> 6] |= 1u64 << (file_page & 63);
@@ -1570,6 +1569,53 @@ mod tests {
         assert_eq!(read(sparse), read(reference));
     }
 
+    /// How many pages of `[addr, addr + len)` are populated in the host mapping.
+    fn resident_pages(mem: &GuestMemoryMmap, addr: GuestAddress, len: usize) -> usize {
+        let host = mem.get_host_address(addr).unwrap();
+        let mut vec = vec![0u8; len / get_page_size().unwrap()];
+        // SAFETY: the range lies within the guest mapping and `vec` has a byte per page.
+        assert_eq!(
+            unsafe { libc::mincore(host.cast(), len, vec.as_mut_ptr()) },
+            0
+        );
+        vec.iter().filter(|b| *b & 1 != 0).count()
+    }
+
+    #[test]
+    fn test_idle_diff_reads_no_discarded_page() {
+        let page_size = get_page_size().unwrap();
+        let size = mib_to_bytes(1);
+        let regions = anonymous(
+            [(GuestAddress(0), size)].into_iter(),
+            true,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        let guest_memory = into_region_ext(regions);
+
+        // The guest gives back all of its memory and writes nothing until the snapshot.
+        guest_memory
+            .write(&vec![1u8; size], GuestAddress(0))
+            .unwrap();
+        guest_memory
+            .discard_free_range(GuestAddress(0), size)
+            .unwrap();
+        guest_memory.reset_dirty();
+        let discarded = guest_memory.discarded_ranges(SnapshotType::Diff);
+        assert_eq!(discarded, vec![(0, size as u64)]);
+
+        let bitmap = HashMap::from([(0, vec![0u64; (size / page_size).div_ceil(64)])]);
+        let mut diff = TempFile::new().unwrap().into_file();
+        diff.set_len(size as u64).unwrap();
+        let dumped = guest_memory
+            .dump_dirty(&mut diff, &bitmap, false, &discarded)
+            .unwrap();
+        assert!(dumped.iter().all(|&w| w == 0));
+        assert_eq!(diff.metadata().unwrap().blocks(), 0);
+        // Reading a discarded page to check it is zero would fault it in.
+        assert_eq!(resident_pages(&guest_memory, GuestAddress(0), size), 0);
+    }
+
     #[test]
     fn test_dumps_leave_out_discarded_pages_still_zero() {
         let page_size = get_page_size().unwrap();
@@ -1604,20 +1650,22 @@ mod tests {
         };
         let want = [fill(1), fill(0), fill(2), fill(0)];
 
-        let mut full = TempFile::new().unwrap().into_file();
-        full.set_len(page_size as u64 * 4).unwrap();
-        guest_memory.dump(&mut full, &discarded).unwrap();
-        assert_eq!(full.stream_position().unwrap(), page_size as u64 * 4);
-
-        // Only page 0 has a dirty bit. The rewritten page 2 must still override the base.
+        // Pages 0, 2 and 3 have dirty bits. Page 1 is clean, so the diff leaves it as the
+        // caller's hole without reading it, and it stays unpopulated.
         guest_memory.reset_dirty();
-        let bitmap = HashMap::from([(0, vec![0b0001])]);
+        let bitmap = HashMap::from([(0, vec![0b1101])]);
         let mut diff = TempFile::new().unwrap().into_file();
         diff.set_len(page_size as u64 * 4).unwrap();
         let dumped = guest_memory
             .dump_dirty(&mut diff, &bitmap, false, &discarded)
             .unwrap();
         assert_eq!(dumped, vec![0b0101]);
+        assert_eq!(resident_pages(&guest_memory, page(1), page_size), 0);
+
+        let mut full = TempFile::new().unwrap().into_file();
+        full.set_len(page_size as u64 * 4).unwrap();
+        guest_memory.dump(&mut full, &discarded).unwrap();
+        assert_eq!(full.stream_position().unwrap(), page_size as u64 * 4);
 
         for file in [&mut full, &mut diff] {
             for (i, want) in want.iter().enumerate() {

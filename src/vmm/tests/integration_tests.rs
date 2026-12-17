@@ -217,6 +217,7 @@ fn test_create_snapshot_records_resident_pages() {
                 expected_session_id: None,
                 expected_generation: None,
                 record_resident,
+                skip_fsync: false,
             }))
             .unwrap();
     };
@@ -277,6 +278,7 @@ fn verify_create_snapshot(
         expected_session_id: None,
         expected_generation: None,
         record_resident: false,
+        skip_fsync: false,
     };
 
     controller
@@ -345,10 +347,12 @@ fn verify_load_snapshot(snapshot_file: TempFile, memory_file: TempFile) {
                 skip_zero_holes: false,
                 fault_around_kib: 0,
                 prefetch_resident: false,
+                fault_fetch_workers: 0,
                 transparent_huge_pages: false,
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -457,6 +461,7 @@ fn test_create_snapshot_flatten_wires_through_overlay_drive() {
         expected_session_id: None,
         expected_generation: None,
         record_resident: false,
+        skip_fsync: false,
     };
     controller
         .handle_request(VmmAction::CreateSnapshot(params))
@@ -505,10 +510,12 @@ fn test_create_snapshot_flatten_wires_through_overlay_drive() {
                 skip_zero_holes: false,
                 fault_around_kib: 0,
                 prefetch_resident: false,
+                fault_fetch_workers: 0,
                 transparent_huge_pages: false,
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -576,6 +583,7 @@ fn test_create_snapshot_flatten_bakes_dirty_content_into_base() {
             expected_session_id: None,
             expected_generation: None,
             record_resident: false,
+            skip_fsync: false,
         }))
         .expect("flatten snapshot");
 
@@ -625,10 +633,12 @@ fn test_create_snapshot_flatten_bakes_dirty_content_into_base() {
                 skip_zero_holes: false,
                 fault_around_kib: 0,
                 prefetch_resident: false,
+                fault_fetch_workers: 0,
                 transparent_huge_pages: false,
                 hole_huge_pages: false,
                 access_log_path: None,
                 record_to: None,
+                chunk_server: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -674,6 +684,7 @@ fn flatten_snapshot_expect_overlay_err(
             expected_session_id: None,
             expected_generation: None,
             record_resident: false,
+            skip_fsync: false,
         }))
         .expect_err("expected overlay error from flatten");
     match err {
@@ -840,6 +851,7 @@ fn test_flatten_skips_non_overlay_device() {
             expected_session_id: None,
             expected_generation: None,
             record_resident: false,
+            skip_fsync: false,
         }))
         .expect("flatten must succeed even with a non-overlay drive in the mix");
 
@@ -873,6 +885,7 @@ fn test_create_snapshot_flatten_requires_delta_dir() {
         expected_session_id: None,
         expected_generation: None,
         record_resident: false,
+        skip_fsync: false,
     };
     let err = controller
         .handle_request(VmmAction::CreateSnapshot(params))
@@ -949,10 +962,12 @@ fn test_guarded_snapshot_session_lifecycle() {
                     skip_zero_holes: false,
                     fault_around_kib: 0,
                     prefetch_resident: false,
+                    fault_fetch_workers: 0,
                     transparent_huge_pages: false,
                     hole_huge_pages: false,
                     access_log_path: None,
                     record_to: None,
+                    chunk_server: None,
                 },
                 track_dirty_pages: true,
                 resume_vm: true,
@@ -978,6 +993,7 @@ fn test_guarded_snapshot_session_lifecycle() {
             expected_session_id: expected_session_id.map(String::from),
             expected_generation,
             record_resident: false,
+            skip_fsync: false,
         })
     };
     fn assert_mismatch(res: Result<VmmData, VmmActionError>) {
@@ -1068,6 +1084,7 @@ fn test_guarded_snapshot_session_lifecycle() {
             expected_session_id: None,
             expected_generation: None,
             record_resident: false,
+            skip_fsync: false,
         }))
         .unwrap();
     assert_mismatch(controller.handle_request(diff_request(
@@ -1172,10 +1189,12 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
             skip_zero_holes: false,
             fault_around_kib: 0,
             prefetch_resident: false,
+            fault_fetch_workers: 0,
             transparent_huge_pages: false,
             hole_huge_pages: false,
             access_log_path: None,
             record_to: None,
+            chunk_server: None,
         },
         track_dirty_pages: false,
         resume_vm: false,

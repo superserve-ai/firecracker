@@ -79,6 +79,12 @@ pub struct CreateSnapshotParams {
     /// for a later restore to prefetch.
     #[serde(default)]
     pub record_resident: bool,
+    /// Return without fsyncing the memory file, its presence side-car or the vmstate:
+    /// they are written and write errors still fail the snapshot, but they survive only
+    /// a process exit, not a host crash, until the caller syncs them. Disk state (drive
+    /// flush, block map side-car, block deltas) stays durable.
+    #[serde(default)]
+    pub skip_fsync: bool,
 }
 
 /// Allows for changing the mapping between tap devices and host devices
@@ -222,6 +228,12 @@ pub struct MemBackendConfig {
     /// `UffdInternal`; ignored otherwise or when the side-car is missing or stale.
     #[serde(default)]
     pub prefetch_resident: bool,
+    /// Threads that read a cold page fault's source into the page cache in parallel, so
+    /// faults from several vCPUs wait on the disk together rather than in turn. 0 (the
+    /// default) reads on the handler thread; at most 64. Only meaningful for
+    /// `UffdInternal`; ignored otherwise and when recording.
+    #[serde(default)]
+    pub fault_fetch_workers: u32,
     /// Advise the host to back guest memory with transparent huge pages. Only memory
     /// the handler never serves benefits. Only meaningful for `UffdInternal`.
     #[serde(default)]
@@ -232,12 +244,30 @@ pub struct MemBackendConfig {
     /// `UffdInternal` with `skip_zero_holes` and dirty tracking; ignored otherwise.
     #[serde(default)]
     pub hole_huge_pages: bool,
-    /// If set, the internal UFFD handler will write each served page offset to this path
-    /// (template-build recording mode). Only meaningful for `UffdInternal`; ignored
-    /// otherwise. When present, prefetch is disabled so the captured trace reflects the
-    /// guest's natural access pattern.
+    /// If set, the internal UFFD handler writes the file offset of each page a guest
+    /// fault took to this path. Only meaningful for `UffdInternal`; ignored otherwise.
+    /// Without `access_log_path`, prefetch, pre-copy, fault-around and zero-hole
+    /// skipping are off so the trace sees every first touch; with it, they run as
+    /// configured and only the pages they miss are recorded, up to 128 Ki pages.
     #[serde(default)]
     pub record_to: Option<PathBuf>,
+    /// Serve guest memory while its files are still being filled: a page whose chunk
+    /// is not yet local waits for the chunk server to fetch it. Only meaningful for
+    /// `UffdInternal`; ignored otherwise.
+    #[serde(default)]
+    pub chunk_server: Option<ChunkServerConfig>,
+}
+
+/// Where a lazily filled `UffdInternal` restore asks for missing chunks. A memory file
+/// with a `<file>.local` side-car (one bit per chunk, set when local) is served only
+/// where its bit is set; one without is wholly local.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkServerConfig {
+    /// Unix stream socket of the chunk server.
+    pub socket_path: PathBuf,
+    /// Chunk size in bytes: a multiple of the guest page size.
+    pub chunk_size: u64,
 }
 
 /// The microVM state options.
@@ -255,4 +285,27 @@ pub enum VmState {
 pub struct Vm {
     /// The microVM state, which can be `paused` or `resumed`.
     pub state: VmState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_server_is_optional_and_strict() {
+        let parse = |extra: &str| {
+            serde_json::from_str::<MemBackendConfig>(&format!(
+                r#"{{"backend_path": "m", "backend_type": "UffdInternal"{extra}}}"#
+            ))
+        };
+        assert_eq!(parse("").unwrap().chunk_server, None);
+        let cs = parse(r#", "chunk_server": {"socket_path": "s", "chunk_size": 2097152}"#)
+            .unwrap()
+            .chunk_server
+            .unwrap();
+        assert_eq!(cs.socket_path, PathBuf::from("s"));
+        assert_eq!(cs.chunk_size, 2 << 20);
+        parse(r#", "chunk_server": {"socket_path": "s"}"#).unwrap_err();
+        parse(r#", "chunk_server": {"socket_path": "s", "chunk_size": 1, "x": 1}"#).unwrap_err();
+    }
 }

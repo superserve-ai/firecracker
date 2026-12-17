@@ -50,8 +50,19 @@ use vmm_sys_util::eventfd::EventFd;
 /// `LoadSnapshot` accepts `mem_backend.transparent_huge_pages`, likewise.
 /// balloon-free-page-snapshot: snapshots preserve balloon-reported zero pages as sparse
 /// extents, including across incremental snapshots.
+/// balloon-free-page-dirty-discards: a diff snapshot zero-checks only the balloon-discarded
+/// pages the guest dirtied since the last snapshot, so reporting costs nothing when idle.
 /// sparse-full-snapshot: `CreateSnapshot` accepts the `SparseFull` snapshot type.
 /// hole-huge-pages: `LoadSnapshot` accepts `mem_backend.hole_huge_pages`, likewise.
+/// snapshot-skip-fsync: `CreateSnapshot` accepts `skip_fsync`, likewise.
+/// chunk-server: `LoadSnapshot` accepts `mem_backend.chunk_server`, likewise; a fetch
+/// that times out exits Firecracker with code 71.
+/// record-misses: `mem_backend.record_to` beside an `access_log_path` keeps prefetch,
+/// pre-copy, fault-around and zero-hole skipping as requested and records only the
+/// pages the guest still faults, up to 128 Ki pages.
+/// fault-fetch-workers: `LoadSnapshot` accepts `mem_backend.fault_fetch_workers`, likewise.
+/// snapshot-compat-N: this build reads exactly the snapshots another build with the same N
+/// writes. Bump N on any change to what a snapshot contains or how it is read.
 pub(crate) const CAPABILITIES: &[&str] = &[
     "serial-console-cap",
     "clock-realtime-flag",
@@ -66,7 +77,13 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "transparent-huge-pages",
     "hole-huge-pages",
     "balloon-free-page-snapshot",
+    "balloon-free-page-dirty-discards",
     "sparse-full-snapshot",
+    "snapshot-skip-fsync",
+    "chunk-server",
+    "record-misses",
+    "fault-fetch-workers",
+    "snapshot-compat-1",
 ];
 
 /// Structure associated with the API server implementation.
@@ -295,6 +312,29 @@ mod tests {
     }"#;
 
     #[test]
+    fn test_snapshot_compat_capability() {
+        let markers: Vec<u32> = CAPABILITIES
+            .iter()
+            .filter_map(|c| c.strip_prefix("snapshot-compat-"))
+            .map(|n| n.parse().expect("snapshot-compat marker must be an integer"))
+            .collect();
+        assert_eq!(markers.len(), 1);
+        assert!(markers[0] > 0);
+    }
+
+    #[test]
+    fn test_free_page_dirty_discards_capability() {
+        // A supervisor only turns free page reporting on when this is advertised.
+        assert!(CAPABILITIES.contains(&"balloon-free-page-dirty-discards"));
+    }
+
+    #[test]
+    fn test_record_misses_capability() {
+        // A supervisor only records beside a prefetch when this is advertised.
+        assert!(CAPABILITIES.contains(&"record-misses"));
+    }
+
+    #[test]
     fn test_serve_vmm_action_request() {
         let to_vmm_fd = EventFd::new(libc::EFD_NONBLOCK).unwrap();
         let (api_request_sender, _from_api) = channel();
@@ -336,6 +376,7 @@ mod tests {
                 expected_session_id: None,
                 expected_generation: None,
                 record_resident: false,
+                skip_fsync: false,
             })),
             start_time_us,
         );
@@ -354,6 +395,7 @@ mod tests {
                 expected_session_id: None,
                 expected_generation: None,
                 record_resident: false,
+                skip_fsync: false,
             })),
             start_time_us,
         );

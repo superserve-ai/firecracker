@@ -177,6 +177,10 @@ def validate_fc_metrics(metrics):
             "vmm_load_snapshot",
             "vmm_pause_vm",
             "vmm_resume_vm",
+            "vmm_snapshot_vmstate",
+            "vmm_snapshot_vmstate_fsync",
+            "vmm_snapshot_mem_dump",
+            "vmm_snapshot_mem_fsync",
         ],
         "logger": [
             "missed_metrics_count",
