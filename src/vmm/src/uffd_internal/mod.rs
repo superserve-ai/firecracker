@@ -2774,7 +2774,8 @@ impl ReadAhead {
         };
         s.next = run.end;
         s.frontier = s.frontier.max(run.end);
-        let window = (run.end - s.start).clamp(2 * block, self.max.max(2 * block));
+        // Never past the cap, even one smaller than the fault-around block.
+        let window = (run.end - s.start).max(2 * block).min(self.max);
         // Asked in batches of half a window, not a block per fault.
         if s.frontier - run.end > window / 2 {
             return None;
@@ -6214,6 +6215,19 @@ mod tests {
         // A fault elsewhere starts its own stream; the first one carries on.
         assert_eq!(ra.fault(&run_at(1000, block), block), None);
         assert!(ra.fault(&run_at(64, block), block).is_none_or(|(from, _)| from == frontier));
+    }
+
+    #[test]
+    fn read_ahead_never_reads_past_a_cap_smaller_than_the_block() {
+        let block = 2048u64 << 10;
+        let ra = ReadAhead::new(64 << 10);
+        assert_eq!(ra.fault(&run_at(0, block), block), None);
+        for k in 1..8 {
+            let run = run_at(k, block);
+            if let Some((from, to)) = ra.fault(&run, block) {
+                assert!(from >= run.end && to - run.end <= 64 << 10, "fault {k}: {from:#x}..{to:#x}");
+            }
+        }
     }
 
     #[test]
