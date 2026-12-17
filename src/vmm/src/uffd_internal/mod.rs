@@ -2828,10 +2828,12 @@ fn ahead_runs(
         let l = layer(off);
         match runs.last_mut() {
             Some((rl, o, len)) if *rl == l && *o + *len == off => *len += ps,
-            _ if runs.len() == MAX_AHEAD_RUNS => {
-                return (runs, region.base_host_virt_addr + (off - region.offset));
+            _ => {
+                if runs.len() == MAX_AHEAD_RUNS {
+                    return (runs, region.base_host_virt_addr + (off - region.offset));
+                }
+                runs.push((l, off, ps));
             }
-            _ => runs.push((l, off, ps)),
         }
         off += ps;
     }
