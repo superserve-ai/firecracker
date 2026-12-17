@@ -234,6 +234,12 @@ pub struct MemBackendConfig {
     /// `UffdInternal`; ignored otherwise and when recording.
     #[serde(default)]
     pub fault_fetch_workers: u32,
+    /// Read the sources of a forward run of page faults up to this many KiB ahead of
+    /// the guest, and each cold fault's block alone, in place of the kernel's
+    /// read-around. 0 (the default) is off; else a power of two up to 65536. Only
+    /// meaningful for `UffdInternal` with `fault_around_kib` set; ignored otherwise.
+    #[serde(default)]
+    pub stream_read_ahead_kib: u32,
     /// Advise the host to back guest memory with transparent huge pages. Only memory
     /// the handler never serves benefits. Only meaningful for `UffdInternal`.
     #[serde(default)]
