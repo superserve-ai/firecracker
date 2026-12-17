@@ -2437,10 +2437,12 @@ fn serve_timed(
         .then(|| fault_run(mappings, backing, page_size, addr))
         .flatten()
     {
-        let ahead = backing.read_ahead.as_ref().and_then(|ra| ra.fault(&run));
-        if let Some((from, to)) = ahead {
-            let pages = read_ahead(backing, &ahead_runs(mappings, backing, from, to));
-            stats.read_ahead_pages.fetch_add(pages, Ordering::Relaxed);
+        if let Some(ra) = &backing.read_ahead {
+            if let Some((from, to)) = ra.fault(&run) {
+                let (runs, end) = ahead_runs(mappings, backing, from, to);
+                ra.asked(&run, end);
+                stats.read_ahead_pages.fetch_add(read_ahead(backing, &runs), Ordering::Relaxed);
+            }
         }
         if let Some(f) = fetch.as_deref_mut() {
             if f.join(run.start, addr) {
@@ -2786,25 +2788,35 @@ impl ReadAhead {
         s.frontier = run.end + window;
         Some((from, s.frontier))
     }
+
+    /// Pulls the frontier of `run`'s stream back to `end` when fewer addresses than
+    /// asked for were read, so the next batch starts there.
+    fn asked(&self, run: &Run, end: u64) {
+        if let Some(s) = self.streams.borrow_mut().0.iter_mut().find(|s| s.next == run.end) {
+            s.frontier = s.frontier.min(end.max(run.end));
+        }
+    }
 }
 
 /// The sources of guest addresses `[from, to)` as (file, file offset, length) runs,
 /// file 0 the overlay and 1 the base, cut at the end of the region, before the first
 /// chunk not local yet, and after `MAX_AHEAD_RUNS` runs, so a fragmented layer map
-/// costs the handler a bounded number of calls per fault.
+/// costs the handler a bounded number of calls per fault. Also returns the guest
+/// address the runs stop at when that cap cut them, else `to`.
 fn ahead_runs(
     mappings: &[GuestRegionUffdMapping],
     backing: &Backing,
     from: u64,
     to: u64,
-) -> Vec<(u8, u64, u64)> {
+) -> (Vec<(u8, u64, u64)>, u64) {
     let Some(region) = mappings.iter().find(|r| {
         from >= r.base_host_virt_addr && from < r.base_host_virt_addr + r.size as u64
     }) else {
-        return Vec::new();
+        return (Vec::new(), to);
     };
     let ps = backing.page_size as u64;
     let file = |a: u64| region.offset + (a - region.base_host_virt_addr);
+    let guest_to = to;
     let to = file(to.min(region.base_host_virt_addr + region.size as u64));
     let layer = |off: u64| match &backing.present {
         Some(p) if backing.base.is_some() && !p.is_set((off / ps) as usize) => 1,
@@ -2813,14 +2825,17 @@ fn ahead_runs(
     let mut runs: Vec<(u8, u64, u64)> = Vec::new();
     let mut off = file(from);
     while off < to && backing.missing(off).is_none() {
+        let l = layer(off);
         match runs.last_mut() {
-            Some((l, o, len)) if *l == layer(off) && *o + *len == off => *len += ps,
-            _ if runs.len() == MAX_AHEAD_RUNS => break,
-            _ => runs.push((layer(off), off, ps)),
+            Some((rl, o, len)) if *rl == l && *o + *len == off => *len += ps,
+            _ if runs.len() == MAX_AHEAD_RUNS => {
+                return (runs, region.base_host_virt_addr + (off - region.offset));
+            }
+            _ => runs.push((l, off, ps)),
         }
         off += ps;
     }
-    runs
+    (runs, guest_to)
 }
 
 /// Asks the kernel to read `runs` (see [`ahead_runs`]) into the page cache without
@@ -6279,9 +6294,18 @@ mod tests {
             page_size: 4096,
             page_size_kib: 4096,
         }];
-        let runs = ahead_runs(&mappings, &backing, 0x4000_0000, 0x4000_0000 + (npages as u64) * 4096);
+        let (runs, end) = ahead_runs(&mappings, &backing, 0x4000_0000, 0x4000_0000 + (npages as u64) * 4096);
         assert_eq!(runs.len(), MAX_AHEAD_RUNS);
         assert!(runs.iter().all(|&(_, _, len)| len == 4096));
+        // The next batch starts where this one stopped.
+        assert_eq!(end, 0x4000_0000 + (MAX_AHEAD_RUNS as u64) * 4096);
+        let ra = ReadAhead::new(4 << 20);
+        let page = |k: u64| Run { start: 0x4000_0000 + k * 4096, page: 0x4000_0000 + k * 4096, end: 0x4000_0000 + (k + 1) * 4096, file: k * 4096 };
+        ra.fault(&page(0));
+        // Pages 2-3 asked for, only page 2 read: the next batch starts at page 3.
+        assert_eq!(ra.fault(&page(1)), Some((page(2).start, page(4).start)));
+        ra.asked(&page(1), page(3).start);
+        assert_eq!(ra.fault(&page(2)).map(|(from, _)| from), Some(page(3).start));
     }
 
     /// A monolithic file shorter than guest memory: faults in order over all of it are
@@ -6360,14 +6384,14 @@ mod tests {
         }];
         let g = |file_pg: u64| 0x4000_0000 + (file_pg - 1) * ps;
         assert_eq!(
-            ahead_runs(&mappings, &backing, g(1), g(9)),
+            ahead_runs(&mappings, &backing, g(1), g(9)).0,
             vec![(1, ps, ps), (0, 2 * ps, 2 * ps), (1, 4 * ps, 2 * ps), (0, 6 * ps, ps), (1, 7 * ps, 2 * ps)]
         );
-        assert_eq!(ahead_runs(&mappings, &backing, g(15), g(40)), vec![(1, 15 * ps, 6 * ps)], "cut at the region end");
+        assert_eq!(ahead_runs(&mappings, &backing, g(15), g(40)).0, vec![(1, 15 * ps, 6 * ps)], "cut at the region end");
         let mappings = [GuestRegionUffdMapping { size: 40 * 4096, ..mappings[0] }];
-        assert_eq!(ahead_runs(&mappings, &backing, g(20), g(40)), vec![(1, 20 * ps, 4 * ps)], "cut at the missing chunk");
-        assert_eq!(ahead_runs(&mappings, &backing, g(60), g(70)), vec![], "outside every region");
-        assert_eq!(read_ahead(&backing, &ahead_runs(&mappings, &backing, g(1), g(9))), 8);
+        assert_eq!(ahead_runs(&mappings, &backing, g(20), g(40)).0, vec![(1, 20 * ps, 4 * ps)], "cut at the missing chunk");
+        assert_eq!(ahead_runs(&mappings, &backing, g(60), g(70)).0, vec![], "outside every region");
+        assert_eq!(read_ahead(&backing, &ahead_runs(&mappings, &backing, g(1), g(9)).0), 8);
     }
 
     #[test]
