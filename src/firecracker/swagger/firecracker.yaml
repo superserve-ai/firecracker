@@ -1534,6 +1534,15 @@ definitions:
           handler thread; at most 64. Only meaningful when backend_type is
           UffdInternal; ignored otherwise and when recording. Support is advertised by
           the fault-fetch-workers capability in `firecracker --version`.
+      stream_read_ahead_kib:
+        type: integer
+        default: 0
+        description: When non-zero, the handler reads the sources of a forward run of
+          page faults up to this many KiB ahead of the guest, and each cold fault's
+          block alone, in place of the kernel's read-around. 0 or a power of two from
+          the host page size in KiB up to 65536. Only meaningful when backend_type is UffdInternal with
+          fault_around_kib set; ignored otherwise. Support is advertised by the
+          stream-read-ahead capability in `firecracker --version`.
       transparent_huge_pages:
         type: boolean
         default: false
@@ -2067,8 +2076,8 @@ definitions:
         format: int64
         description: Of the faults sampled for residency, those whose source was not
           wholly in the page cache when the handler took them up. One fault in 16 is
-          sampled, or every fault with fault_fetch_workers set, when the cold ones that
-          waited on a fetch count in faults_fetched instead.
+          sampled, or every fault with fault_fetch_workers or stream_read_ahead_kib
+          set; the cold ones that waited on a fetch count in faults_fetched instead.
       cold_ns:
         type: integer
         format: int64
@@ -2150,6 +2159,10 @@ definitions:
         type: integer
         format: int64
         description: Faults served inline because their fetch had not landed in time.
+      read_ahead_pages:
+        type: integer
+        format: int64
+        description: Pages read ahead of forward runs of faults (stream_read_ahead_kib).
 
   MemoryHotplugStatus:
     type: object

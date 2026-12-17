@@ -1121,6 +1121,7 @@ pub fn restore_from_snapshot(
                 params.mem_backend.hole_huge_pages,
                 params.mem_backend.chunk_server.as_ref(),
                 params.mem_backend.fault_fetch_workers,
+                params.mem_backend.stream_read_ahead_kib,
                 mem_state,
                 plugged_page_mask(
                     &microvm_state,
@@ -1274,6 +1275,7 @@ fn guest_memory_from_uffd_internal(
     hole_huge_pages: bool,
     chunk_server: Option<&crate::vmm_config::snapshot::ChunkServerConfig>,
     fault_fetch_workers: u32,
+    stream_read_ahead_kib: u32,
     mem_state: &GuestMemoryState,
     plugged: Option<Vec<u64>>,
     track_dirty_pages: bool,
@@ -1301,6 +1303,7 @@ fn guest_memory_from_uffd_internal(
     cfg.transparent_huge_pages = transparent_huge_pages;
     cfg.hole_huge_pages = hole_huge_pages;
     cfg.fault_fetch_workers = fault_fetch_workers;
+    cfg.stream_read_ahead_kib = stream_read_ahead_kib;
     cfg.chunk_server = chunk_server.map(|c| crate::uffd_internal::ChunkServer {
         socket_path: c.socket_path.clone(),
         chunk_size: c.chunk_size,
@@ -1336,7 +1339,8 @@ fn guest_memory_from_uffd_internal(
         }
         e @ (crate::uffd_internal::InternalUffdError::FaultAroundInvalid(_)
         | crate::uffd_internal::InternalUffdError::ChunkSizeInvalid(_)
-        | crate::uffd_internal::InternalUffdError::FetchWorkersInvalid(_)) => {
+        | crate::uffd_internal::InternalUffdError::FetchWorkersInvalid(_)
+        | crate::uffd_internal::InternalUffdError::ReadAheadInvalid(_)) => {
             GuestMemoryFromUffdError::InternalHandler(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 e.to_string(),

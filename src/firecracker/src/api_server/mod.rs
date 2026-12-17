@@ -61,6 +61,8 @@ use vmm_sys_util::eventfd::EventFd;
 /// pre-copy, fault-around and zero-hole skipping as requested and records only the
 /// pages the guest still faults, up to 128 Ki pages.
 /// fault-fetch-workers: `LoadSnapshot` accepts `mem_backend.fault_fetch_workers`, likewise.
+/// stream-read-ahead: `LoadSnapshot` accepts `mem_backend.stream_read_ahead_kib`, likewise,
+/// and `GET /uffd/stats` returns `read_ahead_pages`.
 /// snapshot-compat-N: this build reads exactly the snapshots another build with the same N
 /// writes. Bump N on any change to what a snapshot contains or how it is read.
 pub(crate) const CAPABILITIES: &[&str] = &[
@@ -83,6 +85,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "chunk-server",
     "record-misses",
     "fault-fetch-workers",
+    "stream-read-ahead",
     "snapshot-compat-1",
 ];
 
