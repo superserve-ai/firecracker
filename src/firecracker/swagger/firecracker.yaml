@@ -1539,8 +1539,8 @@ definitions:
         default: 0
         description: When non-zero, the handler reads the sources of a forward run of
           page faults up to this many KiB ahead of the guest, and each cold fault's
-          block alone, in place of the kernel's read-around. 0 or a power of two up to
-          65536. Only meaningful when backend_type is UffdInternal with
+          block alone, in place of the kernel's read-around. 0 or a power of two from
+          the host page size in KiB up to 65536. Only meaningful when backend_type is UffdInternal with
           fault_around_kib set; ignored otherwise. Support is advertised by the
           stream-read-ahead capability in `firecracker --version`.
       transparent_huge_pages:

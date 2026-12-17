@@ -587,7 +587,7 @@ pub enum InternalUffdError {
     ChunkSizeInvalid(u64),
     /// Invalid fault_fetch_workers {0}: must be at most 64
     FetchWorkersInvalid(u32),
-    /// Invalid stream_read_ahead_kib {0}: must be 0 or a power of two up to 65536
+    /// Invalid stream_read_ahead_kib {0}: must be 0 or a power of two from the host page size up to 65536
     ReadAheadInvalid(u32),
     /// Failed to set up the chunk server: {0}
     ChunkServer(std::io::Error),
@@ -615,7 +615,8 @@ pub fn setup(
         return Err(InternalUffdError::FetchWorkersInvalid(cfg.fault_fetch_workers));
     }
     let ra_kib = cfg.stream_read_ahead_kib;
-    if ra_kib != 0 && !(ra_kib.is_power_of_two() && ra_kib <= 65536) {
+    let ra_min = (crate::arch::host_page_size() >> 10) as u32;
+    if ra_kib != 0 && !(ra_kib.is_power_of_two() && (ra_min..=65536).contains(&ra_kib)) {
         return Err(InternalUffdError::ReadAheadInvalid(ra_kib));
     }
     let guest_memory = memory::anonymous(mem_state.regions(), track_dirty_pages, huge_pages)?;
@@ -2436,8 +2437,7 @@ fn serve_timed(
         .then(|| fault_run(mappings, backing, page_size, addr))
         .flatten()
     {
-        let block = backing.fault_around as u64;
-        let ahead = backing.read_ahead.as_ref().and_then(|ra| ra.fault(&run, block));
+        let ahead = backing.read_ahead.as_ref().and_then(|ra| ra.fault(&run));
         if let Some((from, to)) = ahead {
             let pages = read_ahead(backing, &ahead_runs(mappings, backing, from, to));
             stats.read_ahead_pages.fetch_add(pages, Ordering::Relaxed);
@@ -2734,6 +2734,8 @@ fn fault_around(
 
 /// Forward runs of faults tracked at once: about one per vCPU streaming.
 const STREAMS: usize = 8;
+/// Source runs read ahead per fault at most.
+const MAX_AHEAD_RUNS: usize = 16;
 
 /// A forward run of faults: where it began, the guest address its next fault would
 /// take, and how far ahead of it the sources have been asked for.
@@ -2759,9 +2761,8 @@ impl ReadAhead {
         Self { max, streams: Default::default() }
     }
 
-    /// Notes the fault served by `run`, of fault-around `block` bytes; returns the
-    /// guest addresses to read ahead, if any.
-    fn fault(&self, run: &Run, block: u64) -> Option<(u64, u64)> {
+    /// Notes the fault served by `run`; returns the guest addresses to read ahead, if any.
+    fn fault(&self, run: &Run) -> Option<(u64, u64)> {
         let mut guard = self.streams.borrow_mut();
         let (streams, victim) = &mut *guard;
         let Some(s) = streams.iter_mut().find(|s| s.next == run.page) else {
@@ -2774,8 +2775,9 @@ impl ReadAhead {
         };
         s.next = run.end;
         s.frontier = s.frontier.max(run.end);
-        // Never past the cap, even one smaller than the fault-around block.
-        let window = (run.end - s.start).max(2 * block).min(self.max);
+        // As long as the run so far, never past the cap: a run of a few pages cut by
+        // layer changes inside a large block asks for a few pages.
+        let window = (run.end - s.start).min(self.max);
         // Asked in batches of half a window, not a block per fault.
         if s.frontier - run.end > window / 2 {
             return None;
@@ -2787,8 +2789,9 @@ impl ReadAhead {
 }
 
 /// The sources of guest addresses `[from, to)` as (file, file offset, length) runs,
-/// file 0 the overlay and 1 the base, cut at the end of the region and before the
-/// first chunk not local yet.
+/// file 0 the overlay and 1 the base, cut at the end of the region, before the first
+/// chunk not local yet, and after `MAX_AHEAD_RUNS` runs, so a fragmented layer map
+/// costs the handler a bounded number of calls per fault.
 fn ahead_runs(
     mappings: &[GuestRegionUffdMapping],
     backing: &Backing,
@@ -2812,6 +2815,7 @@ fn ahead_runs(
     while off < to && backing.missing(off).is_none() {
         match runs.last_mut() {
             Some((l, o, len)) if *l == layer(off) && *o + *len == off => *len += ps,
+            _ if runs.len() == MAX_AHEAD_RUNS => break,
             _ => runs.push((layer(off), off, ps)),
         }
         off += ps;
@@ -2828,8 +2832,13 @@ fn read_ahead(backing: &Backing, runs: &[(u8, u64, u64)]) -> u64 {
             (1, Some(base)) => base,
             _ => &backing.overlay,
         };
-        // SAFETY: the run lies inside the file mapping (both layers cover all guest
-        // memory); advice only starts reads.
+        // Only a layered restore checks file sizes against guest memory: speculation
+        // must not run past a shorter file's mapping.
+        let len = len.min((map.size as u64).saturating_sub(off));
+        if len == 0 {
+            continue;
+        }
+        // SAFETY: `[off, off + len)` lies inside the file mapping; advice only starts reads.
         unsafe {
             libc::madvise(
                 map.addr.add(off as usize) as *mut libc::c_void,
@@ -6196,13 +6205,13 @@ mod tests {
         let block = 64u64 << 10;
         let ra = ReadAhead::new(16 * block);
         // A lone fault starts a stream but reads nothing ahead.
-        assert_eq!(ra.fault(&run_at(0, block), block), None);
+        assert_eq!(ra.fault(&run_at(0, block)), None);
         // Its retry, as for a deferred fault, neither reads nor replaces it.
-        assert_eq!(ra.fault(&run_at(0, block), block), None);
+        assert_eq!(ra.fault(&run_at(0, block)), None);
         let mut frontier = run_at(1, block).end;
         for k in 1..64 {
             let run = run_at(k, block);
-            if let Some((from, to)) = ra.fault(&run, block) {
+            if let Some((from, to)) = ra.fault(&run) {
                 // Contiguous with what was asked before, ahead of the guest, and never
                 // further than the run so far or the max.
                 assert_eq!(from, frontier, "fault {k}");
@@ -6213,21 +6222,92 @@ mod tests {
             assert!(frontier > run.end, "fault {k}");
         }
         // A fault elsewhere starts its own stream; the first one carries on.
-        assert_eq!(ra.fault(&run_at(1000, block), block), None);
-        assert!(ra.fault(&run_at(64, block), block).is_none_or(|(from, _)| from == frontier));
+        assert_eq!(ra.fault(&run_at(1000, block)), None);
+        assert!(ra.fault(&run_at(64, block)).is_none_or(|(from, _)| from == frontier));
     }
 
     #[test]
     fn read_ahead_never_reads_past_a_cap_smaller_than_the_block() {
         let block = 2048u64 << 10;
         let ra = ReadAhead::new(64 << 10);
-        assert_eq!(ra.fault(&run_at(0, block), block), None);
+        assert_eq!(ra.fault(&run_at(0, block)), None);
         for k in 1..8 {
             let run = run_at(k, block);
-            if let Some((from, to)) = ra.fault(&run, block) {
+            if let Some((from, to)) = ra.fault(&run) {
                 assert!(from >= run.end && to - run.end <= 64 << 10, "fault {k}: {from:#x}..{to:#x}");
+                assert!(to - from <= 64 << 10 && (to - from).is_multiple_of(4096), "fault {k}: {from:#x}..{to:#x}");
             }
         }
+    }
+
+    #[test]
+    fn read_ahead_window_follows_page_runs_inside_a_large_block() {
+        // Layer changes cut a 2 MiB block's faults to a page each: two in a row ask for
+        // the two pages they span, not a block's worth.
+        let ps = 4096u64;
+        let ra = ReadAhead::new(4 << 20);
+        let page = |k: u64| Run { start: 0x4000_0000 + k * ps, page: 0x4000_0000 + k * ps, end: 0x4000_0000 + (k + 1) * ps, file: k * ps };
+        assert_eq!(ra.fault(&page(0)), None);
+        assert_eq!(ra.fault(&page(1)), Some((page(1).end, page(1).end + 2 * ps)));
+    }
+
+    #[test]
+    fn ahead_runs_stop_after_a_bounded_number_of_runs() {
+        let npages = 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let (ov, base) = (dir.path().join("mem.diff"), dir.path().join("mem.base"));
+        std::fs::write(&ov, vec![0u8; npages * 4096]).unwrap();
+        std::fs::write(&base, vec![0u8; npages * 4096]).unwrap();
+        // Overlay and base pages alternate: every page is its own run.
+        let mut present = PresenceBitmap::with_pages(npages);
+        (0..npages).step_by(2).for_each(|pg| present.set(pg));
+        let backing = Backing {
+            overlay: mmap_snapshot(&ov).unwrap(),
+            base: Some(mmap_snapshot(&base).unwrap()),
+            present: Some(Arc::new(present)),
+            page_size: 4096,
+            fault_around: 2048 << 10,
+            wp: false,
+            local: None,
+            read_ahead: None,
+        };
+        #[allow(deprecated)]
+        let mappings = vec![GuestRegionUffdMapping {
+            base_host_virt_addr: 0x4000_0000,
+            size: npages * 4096,
+            offset: 0,
+            page_size: 4096,
+            page_size_kib: 4096,
+        }];
+        let runs = ahead_runs(&mappings, &backing, 0x4000_0000, 0x4000_0000 + (npages as u64) * 4096);
+        assert_eq!(runs.len(), MAX_AHEAD_RUNS);
+        assert!(runs.iter().all(|&(_, _, len)| len == 4096));
+    }
+
+    /// A monolithic file shorter than guest memory: faults in order over all of it are
+    /// served while read-ahead never advises past the file's end.
+    #[test]
+    fn read_ahead_stops_at_the_end_of_a_short_file() {
+        let (file_pages, npages) = (48, 128);
+        let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let (overlay, _) = golden_file(dir.path(), "mem", file_pages, 1, None);
+        let backing = Backing {
+            overlay: mmap_snapshot(&overlay).unwrap(),
+            base: None,
+            present: None,
+            page_size: 4096,
+            fault_around: 64 << 10,
+            wp: false,
+            local: None,
+            read_ahead: Some(ReadAhead::new(1 << 20)),
+        };
+        let handler = Running::start(&uffd, &mappings, backing, 0);
+        for pg in 0..file_pages {
+            assert!(guest_page(mem as usize, pg) == golden_page(1, pg), "page {pg}");
+        }
+        let st = handler.stop();
+        assert!(st.read_ahead_pages > 0 && st.read_ahead_pages <= file_pages as u64, "{st:?}");
     }
 
     #[test]
@@ -6236,14 +6316,14 @@ mod tests {
         let ra = ReadAhead::new(1 << 20);
         let (a, b) = (0u64, 500u64);
         for k in 0..3 {
-            let (ra_a, ra_b) = (ra.fault(&run_at(a + k, block), block), ra.fault(&run_at(b + k, block), block));
+            let (ra_a, ra_b) = (ra.fault(&run_at(a + k, block)), ra.fault(&run_at(b + k, block)));
             assert_eq!((ra_a.is_some(), ra_b.is_some()), (k > 0, k > 0), "fault {k}");
         }
         // STREAMS lone faults push both streams out.
         for k in 0..STREAMS as u64 {
-            ra.fault(&run_at(2000 + 10 * k, block), block);
+            ra.fault(&run_at(2000 + 10 * k, block));
         }
-        assert_eq!(ra.fault(&run_at(a + 3, block), block), None);
+        assert_eq!(ra.fault(&run_at(a + 3, block)), None);
     }
 
     #[test]
@@ -6292,7 +6372,8 @@ mod tests {
 
     #[test]
     fn setup_rejects_an_invalid_stream_read_ahead() {
-        for kib in [3u32, 100, 131072] {
+        // Below a page, not a power of two, above the max.
+        for kib in [1u32, 2, 3, 100, 131072] {
             let dir = tempfile::tempdir().unwrap();
             let mut cfg = config_from_paths(&dir.path().join("none"), None, None, None, false, false, false, 64, false);
             cfg.stream_read_ahead_kib = kib;
