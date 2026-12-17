@@ -203,13 +203,15 @@ pub(super) struct Fetcher {
     prefetching: usize,
     prefetch_cap: usize,
     deadline: Duration,
+    /// Set while faults are served inline; see `Handler::serve_inline`.
+    inline: Arc<AtomicBool>,
 }
 
 /// A fault fetch that landed: the faults waiting on it, and when it was queued.
 pub(super) type Landed = (Vec<u64>, Instant);
 
 impl Fetcher {
-    pub(super) fn new(pool: FetchPool, workers: u32) -> Self {
+    pub(super) fn new(pool: FetchPool, workers: u32, inline: Arc<AtomicBool>) -> Self {
         Self {
             pool,
             waiting: HashMap::new(),
@@ -218,7 +220,13 @@ impl Fetcher {
             prefetching: 0,
             prefetch_cap: workers as usize * PREFETCH_PER_WORKER,
             deadline: FETCH_DEADLINE,
+            inline,
         }
+    }
+
+    /// Whether faults may wait on fetches now: not while they are served inline.
+    pub(super) fn active(&self) -> bool {
+        !self.inline.load(Ordering::Relaxed)
     }
 
     /// Whether the fault at `addr` waits on the run starting at `start` that is
@@ -380,7 +388,7 @@ mod tests {
     fn faults_on_one_run_share_its_fetch_and_land_together() {
         let src = vec![7u8; 64 << 10];
         let pool = FetchPool::start(2, Arc::new(Vec::new())).unwrap();
-        let mut f = Fetcher::new(pool, 2);
+        let mut f = Fetcher::new(pool, 2, Arc::default());
         assert!(!f.join(0x1000, 0x1000), "nothing in flight yet");
         assert!(f.fetch(0x1000, src.as_ptr(), src.len(), 0x3000));
         assert!(f.join(0x1000, 0x1000));
@@ -397,7 +405,7 @@ mod tests {
     #[test]
     fn prefetches_are_bounded_per_worker_and_counted_back_as_they_land() {
         let src = vec![1u8; 4096];
-        let mut f = Fetcher::new(FetchPool::start(1, Arc::new(Vec::new())).unwrap(), 1);
+        let mut f = Fetcher::new(FetchPool::start(1, Arc::new(Vec::new())).unwrap(), 1, Arc::default());
         let mut queued = 0;
         while f.can_prefetch() {
             f.prefetch(queued * 4096, src.as_ptr(), src.len());
@@ -413,7 +421,7 @@ mod tests {
     #[test]
     fn fetches_are_capped_and_a_pool_without_workers_expires_them_inline() {
         let src = vec![1u8; 4096];
-        let mut f = Fetcher::new(FetchPool::start(0, Arc::new(Vec::new())).unwrap(), 0)
+        let mut f = Fetcher::new(FetchPool::start(0, Arc::new(Vec::new())).unwrap(), 0, Arc::default())
             .with_deadline(Duration::from_millis(30));
         for i in 0..MAX_FETCHES as u64 {
             assert!(f.fetch(i << 12, src.as_ptr(), 4096, i << 12));
@@ -434,7 +442,7 @@ mod tests {
     #[test]
     fn a_drain_takes_every_waiter_and_drops_queued_fetches() {
         let src = vec![1u8; 4096];
-        let mut f = Fetcher::new(FetchPool::start(0, Arc::new(Vec::new())).unwrap(), 2);
+        let mut f = Fetcher::new(FetchPool::start(0, Arc::new(Vec::new())).unwrap(), 2, Arc::default());
         assert!(f.fetch(0, src.as_ptr(), 4096, 0x10));
         assert!(f.join(0, 0x20));
         assert!(f.fetch(1 << 12, src.as_ptr(), 4096, 0x30));
@@ -450,7 +458,7 @@ mod tests {
     #[test]
     fn a_broken_pool_turns_fetching_off() {
         let src = vec![1u8; 4096];
-        let mut f = Fetcher::new(FetchPool::start(1, Arc::new(Vec::new())).unwrap(), 1);
+        let mut f = Fetcher::new(FetchPool::start(1, Arc::new(Vec::new())).unwrap(), 1, Arc::default());
         f.pool.broken.store(true, Ordering::Relaxed);
         assert!(!f.fetch(0, src.as_ptr(), 4096, 0));
         assert!(!f.can_prefetch());
@@ -506,7 +514,7 @@ mod tests {
         println!("serial: {runs} x 64 KiB in {serial:?} ({:.0} MiB/s)", len as f64 / serial.as_secs_f64() / 1048576.0);
         for workers in [1u32, 4, 8, 16, 32] {
             drop_cache();
-            let mut f = Fetcher::new(FetchPool::start(workers, Arc::new(Vec::new())).unwrap(), workers);
+            let mut f = Fetcher::new(FetchPool::start(workers, Arc::new(Vec::new())).unwrap(), workers, Arc::default());
             let t = Instant::now();
             let (mut next, mut landed) = (0, 0);
             // Keep 4 x workers in flight, as faults from that many vCPUs would.

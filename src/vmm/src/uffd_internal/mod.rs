@@ -339,7 +339,7 @@ pub struct StatsSnapshot {
     pub fetch_full: u64,
     /// Faults served inline because their fetch had not landed by the deadline.
     pub fetch_expired: u64,
-    /// Pages read ahead of forward runs of faults.
+    /// Pages queued to be read ahead of forward runs of faults.
     pub read_ahead_pages: u64,
 }
 
@@ -500,6 +500,17 @@ pub struct Handler {
     thread: Option<thread::JoinHandle<()>>,
     warmer: Option<(Arc<AtomicBool>, thread::JoinHandle<()>)>,
     hole_slots: Vec<(u64, u64)>,
+    inline: Arc<AtomicBool>,
+}
+
+/// Keeps a handler serving faults inline until dropped; see [`Handler::serve_inline`].
+#[derive(Debug)]
+pub struct ServeInline(Arc<AtomicBool>);
+
+impl Drop for ServeInline {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 impl std::fmt::Debug for Handler {
@@ -537,6 +548,15 @@ impl Handler {
             .send(ack_tx)
             .map_err(|_| DrainError::HandlerExited)?;
         ack_rx.recv().map_err(|_| DrainError::NoAck)
+    }
+
+    /// Serves every fault on the handler thread until the guard drops, handing no
+    /// reads to the fetch or read-ahead threads. Hold it while writing a memory file
+    /// the handler maps: the write holds the file's I/O lock while it faults on guest
+    /// memory, and their reads wait on that lock.
+    pub fn serve_inline(&self) -> ServeInline {
+        self.inline.store(true, Ordering::Relaxed);
+        ServeInline(Arc::clone(&self.inline))
     }
 
     /// Snapshot of the handler's counters at the time of the call.
@@ -838,15 +858,25 @@ pub fn setup(
         bytes if !full_trace && bytes > page_size => bytes,
         _ => 0,
     };
-    let read_ahead = (fault_around != 0 && ra_kib != 0).then(|| {
-        // The kernel's read-around reads up to the device's read-ahead (MiBs on a
-        // striped array) per cold page wherever it lands; this reads what is needed.
-        for m in std::iter::once(&overlay).chain(&base) {
-            // SAFETY: advice on this handler's own read-only file mapping.
-            unsafe { libc::madvise(m.addr as *mut libc::c_void, m.size, libc::MADV_RANDOM) };
+    let inline = Arc::new(AtomicBool::new(false));
+    let read_ahead = match (fault_around != 0 && ra_kib != 0)
+        .then(|| ReadAhead::start(u64::from(ra_kib) << 10, Arc::clone(&inline), Arc::clone(&vmm_filter)))
+    {
+        Some(Ok(ra)) => {
+            // The kernel's read-around reads up to the device's read-ahead (MiBs on a
+            // striped array) per cold page wherever it lands; this reads what is needed.
+            for m in std::iter::once(&overlay).chain(&base) {
+                // SAFETY: advice on this handler's own read-only file mapping.
+                unsafe { libc::madvise(m.addr as *mut libc::c_void, m.size, libc::MADV_RANDOM) };
+            }
+            Some(ra)
         }
-        ReadAhead::new(u64::from(ra_kib) << 10)
-    });
+        Some(Err(e)) => {
+            log::warn!("uffd-readahead: not started: {e}");
+            None
+        }
+        None => None,
+    };
     let backing = Backing {
         overlay,
         base,
@@ -885,7 +915,7 @@ pub fn setup(
         n => match FetchPool::start(n, Arc::clone(&vmm_filter)) {
             Ok(pool) => {
                 log::info!("uffd-internal: {n} fault fetch workers");
-                Some(Fetcher::new(pool, n))
+                Some(Fetcher::new(pool, n, Arc::clone(&inline)))
             }
             Err(e) => {
                 log::warn!("uffd-fetch: not started: {e}");
@@ -961,6 +991,7 @@ pub fn setup(
             thread: Some(thread),
             warmer,
             hole_slots,
+            inline,
         },
     ))
 }
@@ -2425,7 +2456,7 @@ fn serve_timed(
     page_size: usize,
     addr: u64,
     stats: &Stats,
-    mut fetch: Option<&mut Fetcher>,
+    fetch: Option<&mut Fetcher>,
 ) -> ServeOutcome {
     if file_offset(mappings, page_size, addr).is_some_and(|off| backing.missing(off).is_some()) {
         return ServeOutcome::Waiting;
@@ -2433,15 +2464,18 @@ fn serve_timed(
     let started = Instant::now();
     let sampled = stats.residency_tick.fetch_add(1, Ordering::Relaxed) % RESIDENCY_SAMPLE == 0;
     let mut hot = None;
-    if let Some(run) = (sampled || fetch.is_some() || backing.read_ahead.is_some())
+    // While inline, nothing is handed to a thread that reads the memory files.
+    let mut fetch = fetch.filter(|f| f.active());
+    let ra = backing.read_ahead.as_ref().filter(|ra| ra.active());
+    if let Some(run) = (sampled || fetch.is_some() || ra.is_some())
         .then(|| fault_run(mappings, backing, page_size, addr))
         .flatten()
     {
-        if let Some(ra) = &backing.read_ahead {
+        if let Some(ra) = ra {
             if let Some((from, to)) = ra.fault(&run) {
                 let (runs, end) = ahead_runs(mappings, backing, from, to);
                 ra.asked(&run, end);
-                stats.read_ahead_pages.fetch_add(read_ahead(backing, &runs), Ordering::Relaxed);
+                stats.read_ahead_pages.fetch_add(read_ahead(backing, ra, &runs), Ordering::Relaxed);
             }
         }
         if let Some(f) = fetch.as_deref_mut() {
@@ -2452,11 +2486,6 @@ fn serve_timed(
         }
         let (src, len) = (run.src(backing, run.start), (run.end - run.start) as usize);
         hot = resident(src, len);
-        if backing.read_ahead.is_some() && hot == Some(false) {
-            // One read for the block; random advice would read it a page at a time.
-            // SAFETY: advice on the run's source, inside the file mapping.
-            unsafe { libc::madvise(src as *mut libc::c_void, len, libc::MADV_WILLNEED) };
-        }
         if let (Some(f), Some(false)) = (fetch, hot) {
             if f.fetch(run.start, src, len, addr) {
                 stats.fetches.fetch_add(1, Ordering::Relaxed);
@@ -2464,6 +2493,10 @@ fn serve_timed(
                 return ServeOutcome::Fetching;
             }
             stats.fetch_full.fetch_add(1, Ordering::Relaxed);
+        }
+        if let (Some(ra), Some(false)) = (ra, hot) {
+            // One read for the block; random advice would read it a page at a time.
+            ra.queue(src, len);
         }
     }
     let outcome = match fault_around(uffd, mappings, backing, page_size, addr) {
@@ -2738,6 +2771,11 @@ fn fault_around(
 const STREAMS: usize = 8;
 /// Source runs read ahead per fault at most.
 const MAX_AHEAD_RUNS: usize = 16;
+/// Read-ahead requests queued for the read-ahead thread at most; past it one is dropped.
+const ADVICE_QUEUE: usize = 256;
+
+/// A range of a memory file's mapping to read into the page cache: (address, length).
+type Advice = (usize, usize);
 
 /// A forward run of faults: where it began, the guest address its next fault would
 /// take, and how far ahead of it the sources have been asked for.
@@ -2751,16 +2789,47 @@ struct Stream {
 /// Detects faults that each land just past the previous one's run, as a guest reading
 /// memory in order makes, so their sources can be read ahead of the guest. The window
 /// is as long as the run so far, up to `max`: a run that stops wastes at most its own
-/// length. Lives on the handler thread.
+/// length. Lives on the handler thread, which only queues the reads: see [`advise`].
 #[derive(Debug)]
 struct ReadAhead {
     max: u64,
     streams: std::cell::RefCell<([Stream; STREAMS], usize)>,
+    advice: mpsc::SyncSender<Advice>,
+    /// Set while faults are served inline; see [`Handler::serve_inline`].
+    inline: Arc<AtomicBool>,
 }
 
 impl ReadAhead {
-    fn new(max: u64) -> Self {
-        Self { max, streams: Default::default() }
+    /// A read-ahead whose requests arrive on the returned receiver.
+    fn new(max: u64, inline: Arc<AtomicBool>) -> (Self, mpsc::Receiver<Advice>) {
+        let (advice, rx) = mpsc::sync_channel(ADVICE_QUEUE);
+        (Self { max, streams: Default::default(), advice, inline }, rx)
+    }
+
+    /// A read-ahead with its thread running, confined by `filter`.
+    fn start(max: u64, inline: Arc<AtomicBool>, filter: Arc<BpfProgram>) -> std::io::Result<Self> {
+        let (ra, rx) = Self::new(max, inline);
+        thread::Builder::new()
+            .name("uffd-readahead".into())
+            .spawn(move || {
+                if let Err(e) = apply_filter(filter.as_slice()) {
+                    log::error!("uffd-readahead: failed to apply seccomp filter, read-ahead stops: {e:?}");
+                    return;
+                }
+                advise(&rx);
+            })?;
+        Ok(ra)
+    }
+
+    /// Whether read-ahead runs now: not while faults are served inline.
+    fn active(&self) -> bool {
+        !self.inline.load(Ordering::Relaxed)
+    }
+
+    /// Queues a read of `len` bytes of a file mapping at `addr` without waiting; false
+    /// when the queue is full or the thread is gone.
+    fn queue(&self, addr: *const u8, len: usize) -> bool {
+        self.advice.try_send((addr as usize, len)).is_ok()
     }
 
     /// Notes the fault served by `run`; returns the guest addresses to read ahead, if any.
@@ -2840,9 +2909,21 @@ fn ahead_runs(
     (runs, guest_to)
 }
 
-/// Asks the kernel to read `runs` (see [`ahead_runs`]) into the page cache without
-/// waiting for them; returns the pages asked for.
-fn read_ahead(backing: &Backing, runs: &[(u8, u64, u64)]) -> u64 {
+/// Runs on the read-ahead thread until the handler drops its [`ReadAhead`]: asks the
+/// kernel to read each queued range. WILLNEED takes the file's I/O lock, which a
+/// write into that file holds while it faults on guest memory, so a handler thread
+/// asking itself could wait on the fault it is to serve. Advice never reads or
+/// changes memory, so a range unmapped since it was queued costs nothing.
+fn advise(rx: &mpsc::Receiver<Advice>) {
+    for (addr, len) in rx {
+        // SAFETY: advice on a range of a file mapping; it only starts reads.
+        unsafe { libc::madvise(addr as *mut libc::c_void, len, libc::MADV_WILLNEED) };
+    }
+}
+
+/// Queues reads of `runs` (see [`ahead_runs`]) into the page cache; returns the pages
+/// queued.
+fn read_ahead(backing: &Backing, ra: &ReadAhead, runs: &[(u8, u64, u64)]) -> u64 {
     let mut pages = 0;
     for &(layer, off, len) in runs {
         let map = match (layer, &backing.base) {
@@ -2855,15 +2936,10 @@ fn read_ahead(backing: &Backing, runs: &[(u8, u64, u64)]) -> u64 {
         if len == 0 {
             continue;
         }
-        // SAFETY: `[off, off + len)` lies inside the file mapping; advice only starts reads.
-        unsafe {
-            libc::madvise(
-                map.addr.add(off as usize) as *mut libc::c_void,
-                len as usize,
-                libc::MADV_WILLNEED,
-            )
-        };
-        pages += len / backing.page_size as u64;
+        // SAFETY: `off` lies inside the file mapping.
+        if ra.queue(unsafe { map.addr.add(off as usize) }, len as usize) {
+            pages += len / backing.page_size as u64;
+        }
     }
     pages
 }
@@ -5648,7 +5724,7 @@ mod tests {
 
     impl Running {
         fn start(uffd: &Uffd, mappings: &[GuestRegionUffdMapping], backing: Backing, workers: u32) -> Self {
-            let fetch = (workers > 0).then(|| Fetcher::new(FetchPool::start(workers, Arc::new(Vec::new())).unwrap(), workers));
+            let fetch = (workers > 0).then(|| Fetcher::new(FetchPool::start(workers, Arc::new(Vec::new())).unwrap(), workers, Arc::default()));
             Self::with_fetcher(uffd, mappings, backing, fetch)
         }
 
@@ -5746,7 +5822,7 @@ mod tests {
                     fault_around: 64 << 10,
                     wp: false,
                     local: None,
-                    read_ahead: ra.then(|| ReadAhead::new(1 << 20)),
+                    read_ahead: ra.then(|| ReadAhead::start(1 << 20, Arc::default(), Arc::new(Vec::new())).unwrap()),
                 };
                 let handler = Running::start(&uffd, &mappings, backing, workers);
                 let memu = mem as usize;
@@ -5913,7 +5989,7 @@ mod tests {
                 read_ahead: None,
             };
             let deadline = if drain { Duration::from_secs(60) } else { Duration::from_millis(50) };
-            let fetcher = Fetcher::new(FetchPool::start(0, Arc::new(Vec::new())).unwrap(), 0).with_deadline(deadline);
+            let fetcher = Fetcher::new(FetchPool::start(0, Arc::new(Vec::new())).unwrap(), 0, Arc::default()).with_deadline(deadline);
             let handler = Running::with_fetcher(&uffd, &mappings, backing, Some(fetcher));
             let memu = mem as usize;
             // Every eighth page: far enough apart that read-around keeps each cold.
@@ -5976,7 +6052,7 @@ mod tests {
         let stats = Arc::new(Stats::default());
         let s = Arc::clone(&stats);
         let handler = thread::spawn(move || {
-            let fetch = Fetcher::new(FetchPool::start(2, Arc::new(Vec::new())).unwrap(), 2);
+            let fetch = Fetcher::new(FetchPool::start(2, Arc::new(Vec::new())).unwrap(), 2, Arc::default());
             run(
                 handler_uffd, mappings, ps, backing, Vec::new(), None, Arc::new(Vec::new()), s, shutdown_rx, drain_rx, None,
                 Some(client), Some(fetch),
@@ -6220,7 +6296,7 @@ mod tests {
     #[test]
     fn read_ahead_follows_forward_runs_as_far_ahead_as_they_have_run() {
         let block = 64u64 << 10;
-        let ra = ReadAhead::new(16 * block);
+        let ra = ReadAhead::new(16 * block, Arc::default()).0;
         // A lone fault starts a stream but reads nothing ahead.
         assert_eq!(ra.fault(&run_at(0, block)), None);
         // Its retry, as for a deferred fault, neither reads nor replaces it.
@@ -6246,7 +6322,7 @@ mod tests {
     #[test]
     fn read_ahead_never_reads_past_a_cap_smaller_than_the_block() {
         let block = 2048u64 << 10;
-        let ra = ReadAhead::new(64 << 10);
+        let ra = ReadAhead::new(64 << 10, Arc::default()).0;
         assert_eq!(ra.fault(&run_at(0, block)), None);
         for k in 1..8 {
             let run = run_at(k, block);
@@ -6262,7 +6338,7 @@ mod tests {
         // Layer changes cut a 2 MiB block's faults to a page each: two in a row ask for
         // the two pages they span, not a block's worth.
         let ps = 4096u64;
-        let ra = ReadAhead::new(4 << 20);
+        let ra = ReadAhead::new(4 << 20, Arc::default()).0;
         let page = |k: u64| Run { start: 0x4000_0000 + k * ps, page: 0x4000_0000 + k * ps, end: 0x4000_0000 + (k + 1) * ps, file: k * ps };
         assert_eq!(ra.fault(&page(0)), None);
         assert_eq!(ra.fault(&page(1)), Some((page(1).end, page(1).end + 2 * ps)));
@@ -6301,7 +6377,7 @@ mod tests {
         assert!(runs.iter().all(|&(_, _, len)| len == 4096));
         // The next batch starts where this one stopped.
         assert_eq!(end, 0x4000_0000 + (MAX_AHEAD_RUNS as u64) * 4096);
-        let ra = ReadAhead::new(4 << 20);
+        let ra = ReadAhead::new(4 << 20, Arc::default()).0;
         let page = |k: u64| Run { start: 0x4000_0000 + k * 4096, page: 0x4000_0000 + k * 4096, end: 0x4000_0000 + (k + 1) * 4096, file: k * 4096 };
         ra.fault(&page(0));
         // Pages 2-3 asked for, only page 2 read: the next batch starts at page 3.
@@ -6326,7 +6402,7 @@ mod tests {
             fault_around: 64 << 10,
             wp: false,
             local: None,
-            read_ahead: Some(ReadAhead::new(1 << 20)),
+            read_ahead: Some(ReadAhead::start(1 << 20, Arc::default(), Arc::new(Vec::new())).unwrap()),
         };
         let handler = Running::start(&uffd, &mappings, backing, 0);
         for pg in 0..file_pages {
@@ -6336,10 +6412,145 @@ mod tests {
         assert!(st.read_ahead_pages > 0 && st.read_ahead_pages <= file_pages as u64, "{st:?}");
     }
 
+    /// A read-ahead thread stuck in its advice, as on a file whose I/O lock a write
+    /// holds while it faults on guest memory, holds up no fault: requests past its
+    /// queue are dropped.
+    #[test]
+    fn a_stuck_read_ahead_thread_holds_up_no_fault() {
+        let npages = 256;
+        let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let (overlay, _) = golden_file(dir.path(), "mem", npages, 1, None);
+        let (ra, _stuck) = ReadAhead::new(1 << 20, Arc::default());
+        while ra.queue(ptr::null(), 0) {}
+        let backing = Backing {
+            overlay: mmap_snapshot(&overlay).unwrap(),
+            base: None,
+            present: None,
+            page_size: 4096,
+            fault_around: 64 << 10,
+            wp: false,
+            local: None,
+            read_ahead: Some(ra),
+        };
+        let handler = Running::start(&uffd, &mappings, backing, 0);
+        for pg in 0..npages {
+            assert!(guest_page(mem as usize, pg) == golden_page(1, pg), "page {pg}");
+        }
+        let st = handler.stop();
+        assert_eq!((st.read_ahead_pages, st.faults_failed_transient), (0, 0), "{st:?}");
+        // SAFETY: unmap the region mapped by registered_guest.
+        unsafe { libc::munmap(mem, npages * 4096) };
+    }
+
+    /// While serving inline, faults taken by a write of guest memory into the very
+    /// memory file they are served from, as a diff snapshot makes, are served on the
+    /// handler thread alone: nothing is fetched or read ahead, which on a filesystem
+    /// whose advice takes the file's I/O lock would wait on the write. Afterwards
+    /// faults are fetched and read ahead again.
+    #[test]
+    fn a_write_into_the_served_file_is_served_inline() {
+        use std::os::unix::fs::FileExt;
+        let npages = 512;
+        let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = golden_file(dir.path(), "mem.diff", npages, 3, None);
+        let inline = Arc::new(AtomicBool::new(false));
+        let (ra, advice) = ReadAhead::new(1 << 20, Arc::clone(&inline));
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: 4096,
+            fault_around: 64 << 10,
+            wp: false,
+            local: None,
+            read_ahead: Some(ra),
+        };
+        let pool = FetchPool::start(2, Arc::new(Vec::new())).unwrap();
+        let handler = Running::with_fetcher(&uffd, &mappings, backing, Some(Fetcher::new(pool, 2, Arc::clone(&inline))));
+        let half = npages / 2 * 4096;
+        let guard = ServeInline(Arc::clone(&inline));
+        inline.store(true, Ordering::Relaxed);
+        handler.drain();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        // SAFETY: the first half of registered guest memory, faulted in by the write.
+        file.write_all_at(unsafe { std::slice::from_raw_parts(mem as *const u8, half) }, 0).unwrap();
+        let st = handler.stats.snapshot();
+        assert_eq!((st.fetches, st.faults_fetched, st.read_ahead_pages), (0, 0, 0), "{st:?}");
+        assert_eq!(advice.try_iter().count(), 0);
+        drop(guard);
+        // SAFETY: a valid fd and an in-file range.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), half as i64, half as i64, libc::POSIX_FADV_DONTNEED) };
+        let cold = resident(mmap_snapshot(&path).unwrap().addr.wrapping_add(half), 4096) == Some(false);
+        for pg in 0..npages {
+            assert!(guest_page(mem as usize, pg) == golden_page(3, pg), "page {pg}");
+        }
+        let st = handler.stop();
+        assert!(st.read_ahead_pages > 0 && advice.try_iter().count() > 0, "{st:?}");
+        if cold {
+            assert!(st.fetches > 0, "{st:?}");
+        }
+        // SAFETY: unmap the region mapped by registered_guest.
+        unsafe { libc::munmap(mem, npages * 4096) };
+    }
+
+    /// On XFS, read-ahead advice takes the file's I/O lock, which a write into the
+    /// file holds while it faults on guest memory. A write of guest memory into the
+    /// memory file the handler serves it from, in order so read-ahead runs, completes:
+    /// on the handler thread alone, and with fetch workers while serving inline. Runs
+    /// where FC_TEST_XFS_DIR names a directory on XFS.
+    #[test]
+    fn a_write_into_the_served_file_completes_on_xfs() {
+        use std::os::unix::fs::FileExt;
+        let Some(xfs) = std::env::var_os("FC_TEST_XFS_DIR") else {
+            eprintln!("skipping: FC_TEST_XFS_DIR unset");
+            return;
+        };
+        let npages = 4096;
+        for (workers, inline) in [(0u32, false), (2, true)] {
+            let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+            let dir = tempfile::tempdir_in(&xfs).unwrap();
+            let (path, _) = golden_file(dir.path(), "mem.diff", npages, 5, None);
+            let flag = Arc::new(AtomicBool::new(inline));
+            let backing = Backing {
+                overlay: mmap_snapshot(&path).unwrap(),
+                base: None,
+                present: None,
+                page_size: 4096,
+                fault_around: 64 << 10,
+                wp: false,
+                local: None,
+                read_ahead: Some(ReadAhead::start(1 << 20, Arc::clone(&flag), Arc::new(Vec::new())).unwrap()),
+            };
+            let fetch = (workers > 0)
+                .then(|| Fetcher::new(FetchPool::start(workers, Arc::new(Vec::new())).unwrap(), workers, Arc::clone(&flag)));
+            let handler = Running::with_fetcher(&uffd, &mappings, backing, fetch);
+            let (memu, (done, wrote)) = (mem as usize, mpsc::channel());
+            thread::spawn(move || {
+                let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                // SAFETY: registered guest memory, faulted in by the write.
+                let guest = unsafe { std::slice::from_raw_parts(memu as *const u8, npages * 4096) };
+                let _ = done.send(file.write_all_at(guest, 0).is_ok());
+            });
+            assert_eq!(wrote.recv_timeout(Duration::from_secs(30)), Ok(true), "workers={workers}: the write is stuck");
+            for pg in 0..npages {
+                assert!(guest_page(memu, pg) == golden_page(5, pg), "workers={workers} page {pg}");
+            }
+            let st = handler.stop();
+            assert_eq!(st.faults_failed_transient, 0, "{st:?}");
+            if inline {
+                assert_eq!((st.fetches, st.read_ahead_pages), (0, 0), "{st:?}");
+            }
+            // SAFETY: unmap the region mapped by registered_guest.
+            unsafe { libc::munmap(mem, npages * 4096) };
+        }
+    }
+
     #[test]
     fn read_ahead_tracks_streams_side_by_side_and_replaces_the_oldest() {
         let block = 64u64 << 10;
-        let ra = ReadAhead::new(1 << 20);
+        let ra = ReadAhead::new(1 << 20, Arc::default()).0;
         let (a, b) = (0u64, 500u64);
         for k in 0..3 {
             let (ra_a, ra_b) = (ra.fault(&run_at(a + k, block)), ra.fault(&run_at(b + k, block)));
@@ -6393,7 +6604,13 @@ mod tests {
         let mappings = [GuestRegionUffdMapping { size: 40 * 4096, ..mappings[0] }];
         assert_eq!(ahead_runs(&mappings, &backing, g(20), g(40)).0, vec![(1, 20 * ps, 4 * ps)], "cut at the missing chunk");
         assert_eq!(ahead_runs(&mappings, &backing, g(60), g(70)).0, vec![], "outside every region");
-        assert_eq!(read_ahead(&backing, &ahead_runs(&mappings, &backing, g(1), g(9)).0), 8);
+        let (ra, advice) = ReadAhead::new(1 << 20, Arc::default());
+        assert_eq!(read_ahead(&backing, &ra, &ahead_runs(&mappings, &backing, g(1), g(9)).0), 8);
+        // Queued for the read-ahead thread, one range per run, each in its own file.
+        let at = |m: &SnapshotMmap, pg: u64| m.addr as usize + (pg * ps) as usize;
+        let (ov, base) = (&backing.overlay, backing.base.as_ref().unwrap());
+        let want = [(at(base, 1), 4096), (at(ov, 2), 8192), (at(base, 4), 8192), (at(ov, 6), 4096), (at(base, 7), 8192)];
+        assert_eq!(advice.try_iter().collect::<Vec<_>>(), want);
     }
 
     #[test]
