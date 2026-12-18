@@ -3641,7 +3641,7 @@ mod tests {
         // A user-mode-only uffd needs no privileges for self-registered anon memory, but
         // some kernels gate even that (vm.unprivileged_userfaultfd=0). Skip if unavailable
         // rather than fail spuriously — this still exercises the real copy path where it can.
-        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(true).create() {
+        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(false).create() {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("skipping serve_pagefault test: userfaultfd unavailable: {e:?}");
@@ -3718,7 +3718,7 @@ mod tests {
         let ps = 4096usize;
         let npages = 16usize;
         let total = npages * ps;
-        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(true).create() {
+        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(false).create() {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("skipping fault_around test: userfaultfd unavailable: {e:?}");
@@ -3851,7 +3851,7 @@ mod tests {
         let uffd = match UffdBuilder::new()
             .close_on_exec(true)
             .non_blocking(true)
-            .user_mode_only(true)
+            .user_mode_only(false)
             .create()
         {
             Ok(u) => u,
@@ -4093,7 +4093,7 @@ mod tests {
         let region_pages = 384usize;
         let region_len = region_pages * ps;
 
-        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(true).create() {
+        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(false).create() {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("skipping precopy test: userfaultfd unavailable: {e:?}");
@@ -4185,7 +4185,7 @@ mod tests {
         let uffd = match UffdBuilder::new()
             .close_on_exec(true)
             .non_blocking(true)
-            .user_mode_only(true)
+            .user_mode_only(false)
             .create()
         {
             Ok(u) => u,
@@ -4484,7 +4484,7 @@ mod tests {
         let uffd = match UffdBuilder::new()
             .close_on_exec(true)
             .non_blocking(true)
-            .user_mode_only(true)
+            .user_mode_only(false)
             .require_features(FeatureFlags::EVENT_REMOVE)
             .create()
         {
@@ -4920,7 +4920,7 @@ mod tests {
         let ps = 4096usize;
         let npages = 8usize;
         let total = npages * ps;
-        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(true).create() {
+        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(false).create() {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("skipping precopy test: userfaultfd unavailable: {e:?}");
@@ -4969,7 +4969,7 @@ mod tests {
     fn precopy_counts_pages_placed_before_a_failure_that_stops_it() {
         let ps = 4096usize;
         let total = 8 * ps;
-        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(true).create() {
+        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(false).create() {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("skipping precopy test: userfaultfd unavailable: {e:?}");
@@ -5023,7 +5023,7 @@ mod tests {
         let uffd = match UffdBuilder::new()
             .close_on_exec(true)
             .non_blocking(true)
-            .user_mode_only(true)
+            .user_mode_only(false)
             .require_features(FeatureFlags::EVENT_REMOVE)
             .create()
         {
@@ -5094,7 +5094,7 @@ mod tests {
         let npages = 6usize;
         let total = npages * ps;
 
-        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(true).create() {
+        let uffd = match UffdBuilder::new().close_on_exec(true).user_mode_only(false).create() {
             Ok(u) => u,
             Err(e) => {
                 eprintln!("skipping precopy test: userfaultfd unavailable: {e:?}");
