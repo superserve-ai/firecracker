@@ -328,6 +328,12 @@ fn save_snapshot(
 
     snapshot_state_to_file(&microvm_state, &params.snapshot_path, sync, &mut phases)?;
 
+    // The dump may write the very file the handler serves from, so its faults are
+    // served inline, never waiting on a helper thread that waits on the dump.
+    let _inline = vmm
+        .uffd_handler
+        .as_ref()
+        .map(crate::uffd_internal::Handler::serve_inline);
     // Ensure the in-process UFFD handler has drained any kernel-queued events before the
     // memory dump runs concurrently with it.
     if let Some(handler) = &vmm.uffd_handler {
