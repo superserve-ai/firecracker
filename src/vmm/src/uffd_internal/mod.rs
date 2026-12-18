@@ -964,20 +964,7 @@ pub fn setup(
                 log::error!("uffd-internal: handler thread panicked");
                 HandlerExit::Unexpected
             });
-            let code = match clean {
-                HandlerExit::Clean => return,
-                HandlerExit::Unexpected => UFFD_HANDLER_DEATH_EXIT_CODE,
-                HandlerExit::HydrateFailed => HYDRATE_FAILED_EXIT_CODE,
-            };
-            // Handler gone while the guest may still fault. Log always; abort only
-            // when gated on, so the VM dies visibly instead of hanging silently.
-            log::error!("uffd-internal: handler exited unexpectedly ({clean:?})");
-            if abort_on_handler_death {
-                log::error!(
-                    "uffd-internal: aborting Firecracker so the dead VM is surfaced, not frozen"
-                );
-                std::process::exit(code);
-            }
+            handler_ended(clean, abort_on_handler_death);
         })
         .map_err(InternalUffdError::SpawnThread)?;
 
@@ -2026,7 +2013,7 @@ pub const HYDRATE_FAILED_EXIT_CODE: i32 = 71;
 /// signalled shutdown, or Firecracker unmapped the regions as the VM goes away).
 /// `Unexpected` is any error path — the handler can no longer serve faults while the
 /// guest may still need them.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandlerExit {
     Clean,
     Unexpected,
@@ -2034,12 +2021,62 @@ enum HandlerExit {
     HydrateFailed,
 }
 
+/// After the handler ends: on an unexpected end, logs it and, with `abort`, exits
+/// Firecracker with the matching code.
+fn handler_ended(exit: HandlerExit, abort: bool) {
+    let code = match exit {
+        HandlerExit::Clean => return,
+        HandlerExit::Unexpected => UFFD_HANDLER_DEATH_EXIT_CODE,
+        HandlerExit::HydrateFailed => HYDRATE_FAILED_EXIT_CODE,
+    };
+    // Handler gone while the guest may still fault. Log always; abort only
+    // when gated on, so the VM dies visibly instead of hanging silently.
+    log::error!("uffd-internal: handler exited unexpectedly ({exit:?})");
+    if abort {
+        log::error!("uffd-internal: aborting Firecracker so the dead VM is surfaced, not frozen");
+        std::process::exit(code);
+    }
+}
+
+/// [`serve`], then, after a clean end only, joins the fetch workers and the read-ahead
+/// thread and unmaps the memory files, in that order. After any other end, a fault
+/// may stay unserved while a helper waits on a memory file's lock held by a write
+/// that waits on that fault: joining would hang the exit, so they are leaked.
 #[allow(clippy::too_many_arguments)]
 fn run(
     uffd: Uffd,
     mappings: Vec<GuestRegionUffdMapping>,
     page_size: usize,
     backing: Backing,
+    prefetch_offsets: Vec<u64>,
+    recorder: Option<Recorder>,
+    vmm_filter: Arc<BpfProgram>,
+    stats: Arc<Stats>,
+    shutdown_rx: mpsc::Receiver<()>,
+    drain_rx: mpsc::Receiver<mpsc::SyncSender<()>>,
+    precopy: Option<Precopy>,
+    client: Option<ChunkClient>,
+    fetch: Option<Fetcher>,
+) -> HandlerExit {
+    // A panic unwinds past this too, leaking them.
+    let mut held = std::mem::ManuallyDrop::new((fetch, backing));
+    let (fetcher, backing) = &mut *held;
+    let exit = serve(
+        uffd, mappings, page_size, backing, prefetch_offsets, recorder, vmm_filter, stats, shutdown_rx,
+        drain_rx, precopy, client, fetcher,
+    );
+    if exit == HandlerExit::Clean {
+        drop(std::mem::ManuallyDrop::into_inner(held));
+    }
+    exit
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve(
+    uffd: Uffd,
+    mappings: Vec<GuestRegionUffdMapping>,
+    page_size: usize,
+    backing: &Backing,
     prefetch_offsets: Vec<u64>,
     mut recorder: Option<Recorder>,
     vmm_filter: Arc<BpfProgram>,
@@ -2048,11 +2085,8 @@ fn run(
     drain_rx: mpsc::Receiver<mpsc::SyncSender<()>>,
     mut precopy: Option<Precopy>,
     mut client: Option<ChunkClient>,
-    fetch: Option<Fetcher>,
+    fetcher: &mut Option<Fetcher>,
 ) -> HandlerExit {
-    // A local, so the workers are joined before `backing`, whose mappings they read,
-    // is unmapped: locals drop before parameters.
-    let mut fetcher = fetch;
     // Apply the same seccomp filter as the VMM thread before serving any events.
     if let Err(e) = apply_filter(vmm_filter.as_slice()) {
         log::error!("uffd-internal: failed to apply seccomp filter, exiting: {e:?}");
@@ -2079,7 +2113,7 @@ fn run(
             drain_to_completion(
                 &uffd,
                 &mappings,
-                &backing,
+                backing,
                 page_size,
                 &mut deferred,
                 recorder.as_mut(),
@@ -2093,7 +2127,7 @@ fn run(
             drain_to_completion(
                 &uffd,
                 &mappings,
-                &backing,
+                backing,
                 page_size,
                 &mut deferred,
                 recorder.as_mut(),
@@ -2163,7 +2197,7 @@ fn run(
         retry_deferred(
             &uffd,
             &mappings,
-            &backing,
+            backing,
             page_size,
             &mut deferred,
             recorder.as_mut(),
@@ -2174,7 +2208,7 @@ fn run(
             serve_landed(
                 &uffd,
                 &mappings,
-                &backing,
+                backing,
                 page_size,
                 f,
                 pfds[3].revents != 0,
@@ -2208,7 +2242,7 @@ fn run(
                     Some(f) => {
                         while prefetch_cursor < prefetch_offsets.len() && f.can_prefetch() {
                             let off = prefetch_offsets[prefetch_cursor];
-                            if let Some(src) = prefetch_source(&mappings, &backing, page_size, off) {
+                            if let Some(src) = prefetch_source(&mappings, backing, page_size, off) {
                                 f.prefetch(off, src, page_size);
                             }
                             prefetch_cursor += 1;
@@ -2218,7 +2252,7 @@ fn run(
                         prefetch_one(
                             &uffd,
                             &mappings,
-                            &backing,
+                            backing,
                             page_size,
                             prefetch_offsets[prefetch_cursor],
                             &stats,
@@ -2239,7 +2273,7 @@ fn run(
                     handle_event(
                         &uffd,
                         &mappings,
-                        &backing,
+                        backing,
                         page_size,
                         ev,
                         recorder.as_mut(),
@@ -4753,6 +4787,88 @@ mod tests {
         guest.join().unwrap();
         // SAFETY: unmap the region mapped above.
         unsafe { libc::munmap(mem, npages * ps) };
+    }
+
+    /// A handler that fails on a chunk the server never sends exits Firecracker with
+    /// its code even while a helper thread is stuck, as on a memory file's lock held
+    /// by a write that waits on the unserved fault. Runs itself in a child process.
+    #[test]
+    fn a_hydration_failure_exits_past_a_stuck_helper() {
+        const CHILD: &str = "FC_TEST_UFFD_EXIT_CHILD";
+        let ps = 4096usize;
+        let npages = 8;
+        if std::env::var_os(CHILD).is_none() {
+            let Some((_uffd, mem, _)) = registered_guest(1) else { return };
+            // SAFETY: unmap the region mapped by registered_guest.
+            unsafe { libc::munmap(mem, ps) };
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "uffd_internal::tests::a_hydration_failure_exits_past_a_stuck_helper"])
+                .env(CHILD, "1")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let started = Instant::now();
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if started.elapsed() > Duration::from_secs(30) {
+                    let _ = child.kill();
+                    panic!("the handler's exit hung on the stuck helper");
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!(status.code(), Some(HYDRATE_FAILED_EXIT_CODE));
+            return;
+        }
+        let (uffd, mem, mappings) = registered_guest(npages).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.snap");
+        std::fs::write(&path, vec![7u8; npages * ps]).unwrap();
+        let (soft, hard) = (Duration::from_millis(50), Duration::from_millis(300));
+        let (listener, client, local) = chunk_fixture(dir.path(), 4 * ps as u64, 2, &[1], soft, hard);
+        let _server = listener.accept().unwrap();
+        // A read-ahead thread that never finishes its advice.
+        let (mut ra, _advice) = ReadAhead::new(1 << 20, Arc::default());
+        ra.thread = Some(thread::spawn(|| loop {
+            thread::park();
+        }));
+        let backing = Backing {
+            overlay: mmap_snapshot(&path).unwrap(),
+            base: None,
+            present: None,
+            page_size: ps,
+            fault_around: 0,
+            wp: false,
+            local: Some(local),
+            read_ahead: Some(ra),
+        };
+        let mem_addr = mem as usize;
+        thread::spawn(move || {
+            // SAFETY: the page lies within the registered region.
+            unsafe { ptr::read_volatile((mem_addr as *const u8).add(5 * ps)) }
+        });
+        // SAFETY: `uffd` is alive; the duplicate is owned only by the handler.
+        let handler_uffd = unsafe { Uffd::from_raw_fd(libc::dup(uffd.as_raw_fd())) };
+        let (_shutdown_tx, shutdown_rx) = mpsc::channel();
+        let (_drain_tx, drain_rx) = mpsc::sync_channel(0);
+        let exit = run(
+            handler_uffd,
+            mappings,
+            ps,
+            backing,
+            Vec::new(),
+            None,
+            Arc::new(Vec::new()),
+            Arc::new(Stats::default()),
+            shutdown_rx,
+            drain_rx,
+            None,
+            Some(client),
+            None,
+        );
+        handler_ended(exit, true);
+        unreachable!("the handler ended {exit:?} without exiting");
     }
 
     #[test]

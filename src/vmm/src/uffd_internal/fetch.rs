@@ -260,9 +260,10 @@ impl Fetcher {
         true
     }
 
-    /// Whether another access-log page may be fetched now.
+    /// Whether another access-log page may be fetched now: not while faults are
+    /// served inline, which keeps the handler's place in the log until then.
     pub(super) fn can_prefetch(&self) -> bool {
-        self.prefetching < self.prefetch_cap && !self.pool.broken.load(Ordering::Relaxed)
+        self.prefetching < self.prefetch_cap && !self.pool.broken.load(Ordering::Relaxed) && self.active()
     }
 
     /// Queues a fetch of the access-log page at file offset `off`, `len` bytes at `src`.
@@ -415,6 +416,15 @@ mod tests {
         let (_, mut prefetched) = landed_within(&mut f, PREFETCH_PER_WORKER);
         prefetched.sort_unstable();
         assert_eq!(prefetched, (0..queued).map(|i| i * 4096).collect::<Vec<_>>());
+        assert!(f.can_prefetch());
+    }
+
+    #[test]
+    fn no_prefetch_while_serving_inline() {
+        let inline = Arc::new(AtomicBool::new(true));
+        let f = Fetcher::new(FetchPool::start(1, Arc::new(Vec::new())).unwrap(), 1, Arc::clone(&inline));
+        assert!(!f.can_prefetch());
+        inline.store(false, Ordering::Relaxed);
         assert!(f.can_prefetch());
     }
 
