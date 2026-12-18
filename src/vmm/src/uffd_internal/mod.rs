@@ -1960,6 +1960,8 @@ pub fn present_pages(
 /// named by `Config::snapshot_path`; in layered mode `base` + `present` resolve
 /// pages absent from the overlay to the template.
 struct Backing {
+    /// First, so its thread is joined before the mappings it advises are unmapped.
+    read_ahead: Option<ReadAhead>,
     overlay: SnapshotMmap,
     base: Option<SnapshotMmap>,
     present: Option<Arc<PresenceBitmap>>,
@@ -1972,7 +1974,6 @@ struct Backing {
     wp: bool,
     /// Which chunks of each layer are local; None when every file is.
     local: Option<LocalChunks>,
-    read_ahead: Option<ReadAhead>,
 }
 
 impl Backing {
@@ -2794,22 +2795,33 @@ struct Stream {
 struct ReadAhead {
     max: u64,
     streams: std::cell::RefCell<([Stream; STREAMS], usize)>,
-    advice: mpsc::SyncSender<Advice>,
+    /// Dropped to end the thread.
+    advice: Option<mpsc::SyncSender<Advice>>,
+    thread: Option<thread::JoinHandle<()>>,
     /// Set while faults are served inline; see [`Handler::serve_inline`].
     inline: Arc<AtomicBool>,
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        self.advice = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl ReadAhead {
     /// A read-ahead whose requests arrive on the returned receiver.
     fn new(max: u64, inline: Arc<AtomicBool>) -> (Self, mpsc::Receiver<Advice>) {
         let (advice, rx) = mpsc::sync_channel(ADVICE_QUEUE);
-        (Self { max, streams: Default::default(), advice, inline }, rx)
+        (Self { max, streams: Default::default(), advice: Some(advice), thread: None, inline }, rx)
     }
 
     /// A read-ahead with its thread running, confined by `filter`.
     fn start(max: u64, inline: Arc<AtomicBool>, filter: Arc<BpfProgram>) -> std::io::Result<Self> {
-        let (ra, rx) = Self::new(max, inline);
-        thread::Builder::new()
+        let (mut ra, rx) = Self::new(max, inline);
+        let thread = thread::Builder::new()
             .name("uffd-readahead".into())
             .spawn(move || {
                 if let Err(e) = apply_filter(filter.as_slice()) {
@@ -2818,6 +2830,7 @@ impl ReadAhead {
                 }
                 advise(&rx);
             })?;
+        ra.thread = Some(thread);
         Ok(ra)
     }
 
@@ -2829,7 +2842,7 @@ impl ReadAhead {
     /// Queues a read of `len` bytes of a file mapping at `addr` without waiting; false
     /// when the queue is full or the thread is gone.
     fn queue(&self, addr: *const u8, len: usize) -> bool {
-        self.advice.try_send((addr as usize, len)).is_ok()
+        self.advice.as_ref().is_some_and(|a| a.try_send((addr as usize, len)).is_ok())
     }
 
     /// Notes the fault served by `run`; returns the guest addresses to read ahead, if any.
@@ -2912,8 +2925,7 @@ fn ahead_runs(
 /// Runs on the read-ahead thread until the handler drops its [`ReadAhead`]: asks the
 /// kernel to read each queued range. WILLNEED takes the file's I/O lock, which a
 /// write into that file holds while it faults on guest memory, so a handler thread
-/// asking itself could wait on the fault it is to serve. Advice never reads or
-/// changes memory, so a range unmapped since it was queued costs nothing.
+/// asking itself could wait on the fault it is to serve.
 fn advise(rx: &mpsc::Receiver<Advice>) {
     for (addr, len) in rx {
         // SAFETY: advice on a range of a file mapping; it only starts reads.
@@ -4556,11 +4568,20 @@ mod tests {
     /// Guest memory of `npages` 4 KiB pages registered with a fresh uffd, or None
     /// where userfaultfd is unavailable.
     fn registered_guest(npages: usize) -> Option<(Uffd, *mut libc::c_void, Vec<GuestRegionUffdMapping>)> {
+        registered_guest_with(npages, true)
+    }
+
+    /// As [`registered_guest`]; without `user_mode_only` the kernel's own accesses to
+    /// guest memory, as a write from it into a file makes, fault to the handler too.
+    fn registered_guest_with(
+        npages: usize,
+        user_mode_only: bool,
+    ) -> Option<(Uffd, *mut libc::c_void, Vec<GuestRegionUffdMapping>)> {
         let ps = 4096usize;
         let uffd = match UffdBuilder::new()
             .close_on_exec(true)
             .non_blocking(true)
-            .user_mode_only(true)
+            .user_mode_only(user_mode_only)
             .require_features(FeatureFlags::EVENT_REMOVE)
             .create()
         {
@@ -6452,7 +6473,7 @@ mod tests {
     fn a_write_into_the_served_file_is_served_inline() {
         use std::os::unix::fs::FileExt;
         let npages = 512;
-        let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+        let Some((uffd, mem, mappings)) = registered_guest_with(npages, false) else { return };
         let dir = tempfile::tempdir().unwrap();
         let (path, _) = golden_file(dir.path(), "mem.diff", npages, 3, None);
         let inline = Arc::new(AtomicBool::new(false));
@@ -6509,7 +6530,7 @@ mod tests {
         };
         let npages = 4096;
         for (workers, inline) in [(0u32, false), (2, true)] {
-            let Some((uffd, mem, mappings)) = registered_guest(npages) else { return };
+            let Some((uffd, mem, mappings)) = registered_guest_with(npages, false) else { return };
             let dir = tempfile::tempdir_in(&xfs).unwrap();
             let (path, _) = golden_file(dir.path(), "mem.diff", npages, 5, None);
             let flag = Arc::new(AtomicBool::new(inline));
