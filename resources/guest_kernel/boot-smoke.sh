@@ -29,7 +29,8 @@ for request in 1 1 2; do
     /bin/busybox sleep 1
   done
 done
-if [ "$scans" = 3 ]; then echo GUEST_SMOKE_OK; else echo GUEST_SMOKE_FAIL; fi
+# PSI must be on without psi=1 on the command line.
+if [ "$scans" = 3 ] && [ -r /proc/pressure/memory ]; then echo GUEST_SMOKE_OK; else echo GUEST_SMOKE_FAIL; fi
 /bin/busybox reboot -f
 EOF
 chmod +x "$work/root/init"
