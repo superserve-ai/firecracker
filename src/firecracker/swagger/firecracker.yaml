@@ -1570,6 +1570,15 @@ definitions:
           first touch is recorded; with it, they run as requested and only the
           pages they miss are recorded, up to 131072 pages. Support for the
           latter is advertised by the record-misses capability.
+      precopy_after_record:
+        type: boolean
+        default: false
+        description: With record_to beside access_log_path, start the pre-copy
+          prefetch_resident or eager_overlay asks for only once the recording ends
+          (its file unlinked, 131072 pages recorded, or 30 s passed), so the pages
+          it would place fault and are recorded first. Only meaningful when
+          backend_type is UffdInternal; ignored otherwise. Support is advertised by
+          the precopy-after-record capability in `firecracker --version`.
       abort_on_handler_death:
         type: boolean
         default: false
@@ -2163,6 +2172,16 @@ definitions:
         type: integer
         format: int64
         description: Pages read ahead of forward runs of faults (stream_read_ahead_kib).
+      recorder_flushes:
+        type: integer
+        format: int64
+        description: Writes record_to made; its lines are buffered, so one write
+          carries many.
+      fault_around_pages_recording:
+        type: integer
+        format: int64
+        description: Of fault_around_pages, those placed while record_to was
+          recording.
 
   MemoryHotplugStatus:
     type: object

@@ -200,6 +200,9 @@ struct Stats {
     fetch_full: AtomicU64,
     fetch_expired: AtomicU64,
     read_ahead_pages: AtomicU64,
+    recorder_flushes: AtomicU64,
+    recording: AtomicBool,
+    fault_around_pages_recording: AtomicU64,
 }
 
 /// Fault service-time buckets: the first holds times under 4 µs, each later one twice
@@ -341,6 +344,10 @@ pub struct StatsSnapshot {
     pub fetch_expired: u64,
     /// Pages queued to be read ahead of forward runs of faults.
     pub read_ahead_pages: u64,
+    /// Writes the recorder made: its lines are buffered, so one write carries many.
+    pub recorder_flushes: u64,
+    /// Of `fault_around_pages`, those placed while the recorder was recording.
+    pub fault_around_pages_recording: u64,
 }
 
 impl Stats {
@@ -378,6 +385,11 @@ impl Stats {
             fetch_full: self.fetch_full.load(Ordering::Relaxed),
             fetch_expired: self.fetch_expired.load(Ordering::Relaxed),
             read_ahead_pages: self.read_ahead_pages.load(Ordering::Relaxed),
+            recorder_flushes: self.recorder_flushes.load(Ordering::Relaxed),
+            fault_around_pages_recording: match self.recording.load(Ordering::Relaxed) {
+                true => self.fault_around_pages.load(Ordering::Relaxed),
+                false => self.fault_around_pages_recording.load(Ordering::Relaxed),
+            },
         }
     }
 
@@ -453,6 +465,9 @@ pub struct Config {
     /// and each cold fault's block alone, instead of the kernel's read-around; 0 is
     /// off. Needs fault-around. See [`ReadAhead`].
     pub stream_read_ahead_kib: u32,
+    /// Recording beside a trace: hold the pre-copy back until the recording ends, so
+    /// the pages it would place fault and are recorded. See [`Recorder::flush`].
+    pub precopy_after_record: bool,
 }
 
 impl Config {
@@ -844,7 +859,10 @@ pub fn setup(
             Arc::clone(&stats),
             Arc::clone(&vmm_filter),
         ) {
-            Ok((precopy, warmer)) => (Some(precopy), Some(warmer)),
+            Ok((mut precopy, warmer)) => {
+                precopy.after_record = cfg.precopy_after_record && cfg.record_to.is_some();
+                (Some(precopy), Some(warmer))
+            }
             Err(e) => {
                 log::warn!("uffd-precopy: not started: {e}");
                 (None, None)
@@ -901,7 +919,8 @@ pub fn setup(
         Some(path) => {
             // A full trace stays unbounded: a template's trace is all of its boot.
             let max = if full_trace { usize::MAX } else { RECORD_MISSES_MAX_PAGES };
-            Some(Recorder::create(path, max).map_err(InternalUffdError::OpenRecorder)?)
+            let rec = Recorder::create(path, max, Arc::clone(&stats));
+            Some(rec.map_err(InternalUffdError::OpenRecorder)?)
         }
         None => None,
     };
@@ -1187,6 +1206,8 @@ struct Precopy {
     copied: usize,
     skipped: usize,
     started: Instant,
+    /// Held back while the recorder records; see [`Config::precopy_after_record`].
+    after_record: bool,
 }
 
 /// What one pre-copy step did.
@@ -1308,6 +1329,7 @@ fn start_warmer(
             copied: 0,
             skipped: 0,
             started: Instant::now(),
+            after_record: false,
         },
         (stop, thread),
     ))
@@ -2098,6 +2120,10 @@ fn serve(
     let mut deferred: Vec<u64> = Vec::new();
     let mut prefetch_cursor = 0usize;
     let mut precopy_queued = false;
+    let mut held_precopy = match &precopy {
+        Some(p) if p.after_record && recorder.is_some() => precopy.take(),
+        _ => None,
+    };
     let pollfd = libc::pollfd {
         fd: uffd.as_raw_fd(),
         events: libc::POLLIN,
@@ -2108,8 +2134,7 @@ fn serve(
         if shutdown_rx.try_recv().is_ok() {
             // Drain anything the kernel has queued, then exit. The VM is paused before
             // snapshot save and before VM destroy, so no new faults arrive after this.
-            // The recorder (when active) writes its trace line-by-line during record(),
-            // so no shutdown-time flush is needed for it.
+            // The recorder, when active, writes what it holds as it drops.
             drain_to_completion(
                 &uffd,
                 &mappings,
@@ -2134,7 +2159,13 @@ fn serve(
                 &stats,
                 fetcher.as_mut(),
             );
+            if let Some(p) = tick_recorder(&mut recorder, &mut held_precopy, Instant::now(), true) {
+                (precopy, precopy_queued) = (Some(p), true);
+            }
             let _ = ack.send(());
+        }
+        if let Some(p) = tick_recorder(&mut recorder, &mut held_precopy, Instant::now(), false) {
+            (precopy, precopy_queued) = (Some(p), true);
         }
 
         // While prefetch entries or pre-copy chunks remain, poll non-blocking so the
@@ -2147,6 +2178,15 @@ fn serve(
         let mut poll_timeout = if prefetch_ready || precopy_queued { 0 } else { POLL_TIMEOUT_MS };
         if let Some(d) = fetcher.as_ref().and_then(|f| f.next_expiry(Instant::now())) {
             poll_timeout = poll_timeout.min(i32::try_from(d.as_millis()).unwrap_or(i32::MAX).saturating_add(1));
+        }
+        // Wake to flush lines still buffered, and soon enough to start a held-back
+        // pre-copy once the recording's reader has taken the file.
+        if let Some(r) = recorder.as_ref() {
+            if !r.file.buffer().is_empty() {
+                poll_timeout = poll_timeout.min(RECORD_FLUSH_INTERVAL.as_millis() as i32);
+            } else if held_precopy.is_some() {
+                poll_timeout = poll_timeout.min(RECORD_TAKEN_POLL_MS);
+            }
         }
 
         // Ask for the chunks deferred faults wait on, before sleeping on the answer.
@@ -2280,7 +2320,15 @@ fn serve(
                         &mut deferred,
                         &stats,
                         fetcher.as_mut(),
-                    )
+                    );
+                    // A guest that keeps faulting keeps this loop going; an end this
+                    // finds is kept for the outer loop to act on.
+                    if let Some(r) = recorder.as_mut() {
+                        let now = Instant::now();
+                        if r.due(now) {
+                            let _ = r.flush(now);
+                        }
+                    }
                 }
                 Ok(None) => break,
                 Err(UffdCrateError::SystemError(e))
@@ -3319,48 +3367,149 @@ fn unregister_range(uffd: &Uffd, start: *mut libc::c_void, end: *mut libc::c_voi
 /// trace, so recording stops costing anything once the guest is past its wake.
 const RECORD_MISSES_MAX_PAGES: usize = 128 << 10;
 
-/// Records each unique page-fault offset in first-touch order by appending a line to
-/// the target file as each new offset is observed, up to `max` offsets.
+/// Longest a recorded line waits in the recorder's buffer. Its reader takes the file
+/// while Firecracker runs, as soon as the guest is awake.
+const RECORD_FLUSH_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Longest a held-back pre-copy waits for the recording to end, should its reader
+/// never take the file.
+const RECORD_PRECOPY_WAIT: Duration = Duration::from_secs(30);
+
+/// How often an idle handler holding back a pre-copy looks for the recording's end.
+const RECORD_TAKEN_POLL_MS: i32 = 10;
+
+/// Records each unique page-fault offset in first-touch order, a line each, up to
+/// `max` offsets.
 ///
-/// The file is opened up front and held for the recorder's lifetime; the kernel page
-/// cache absorbs the per-fault writes and the periodic dirty-pages writeback eventually
-/// reaches disk without requiring an explicit flush at shutdown. A SIGKILL'd Firecracker
-/// loses at most the last few unwritten-back entries; [`load_prefetch_offsets`] is
-/// robust to truncation, so the next restore replays a valid prefix with degraded
-/// prefetch coverage and no incorrect behavior.
+/// Lines are buffered and written whole, at most [`RECORD_FLUSH_INTERVAL`] late, so
+/// recording costs no syscall per fault. A SIGKILL'd Firecracker loses at most that
+/// much of the trace; [`load_prefetch_offsets`] and the supervisor's reader take any
+/// prefix of it.
 #[derive(Debug)]
 struct Recorder {
     seen: HashSet<u64>,
-    file: std::fs::File,
+    file: std::io::BufWriter<std::fs::File>,
     max: usize,
+    stats: Arc<Stats>,
+    flushed_at: Instant,
+    started: Instant,
+    /// Set once a flush finds the recording over, for the handler loop to end it.
+    over: Option<RecordEnd>,
+}
+
+/// Why a recording ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordEnd {
+    /// Its reader unlinked the file: whatever comes after is not read.
+    Taken,
+    /// It holds `max` offsets.
+    Full,
+    /// A held-back pre-copy waited [`RECORD_PRECOPY_WAIT`] for it to end.
+    Waited,
+}
+
+/// Flushes the recorder when due (always with `force`) and ends the recording once it
+/// is over, returning the pre-copy it held back, which may start now.
+fn tick_recorder(
+    recorder: &mut Option<Recorder>,
+    held: &mut Option<Precopy>,
+    now: Instant,
+    force: bool,
+) -> Option<Precopy> {
+    let r = recorder.as_mut().filter(|r| force || r.over.is_some() || r.due(now))?;
+    let waited = held.is_some() && now.duration_since(r.started) >= RECORD_PRECOPY_WAIT;
+    let why = r.over.or_else(|| r.flush(now)).or(waited.then_some(RecordEnd::Waited))?;
+    recorder.take()?.end(&why);
+    let mut p = held.take()?;
+    p.started = now;
+    Some(p)
 }
 
 impl Recorder {
-    fn create(path: &Path, max: usize) -> std::io::Result<Self> {
+    fn create(path: &Path, max: usize, stats: Arc<Stats>) -> std::io::Result<Self> {
+        let file = std::fs::File::create(path)?;
+        stats.recording.store(true, Ordering::Relaxed);
         Ok(Self {
             seen: HashSet::new(),
-            file: std::fs::File::create(path)?,
+            file: std::io::BufWriter::with_capacity(64 << 10, file),
             max,
+            stats,
+            flushed_at: Instant::now(),
+            started: Instant::now(),
+            over: None,
         })
     }
 
     /// Returns true when `offset` was newly inserted (and a line was appended), false
     /// when it was already present or the recorder is full.
     fn record(&mut self, offset: u64) -> bool {
-        if self.seen.len() >= self.max {
+        if self.seen.len() >= self.max || !self.seen.insert(offset) {
             return false;
         }
-        if self.seen.insert(offset) {
-            if self.seen.len() == self.max {
-                log::info!("uffd-internal: recorder full at {} pages; recording stops", self.max);
-            }
-            // Best-effort write: a failed append degrades prefetch coverage on the
-            // next restore but is not a VM-correctness concern.
-            let _ = writeln!(self.file, "{offset}");
-            true
-        } else {
-            false
+        let mut line = [0u8; 24];
+        let mut rest = &mut line[..];
+        let _ = writeln!(rest, "{offset}");
+        let n = 24 - rest.len();
+        // One write per line, so a flush the buffer forces leaves only whole lines.
+        if self.file.buffer().len() + n > self.file.capacity() {
+            self.stats.recorder_flushes.fetch_add(1, Ordering::Relaxed);
         }
+        // Best-effort write: a failed append degrades prefetch coverage on the
+        // next restore but is not a VM-correctness concern.
+        let _ = self.file.write_all(&line[..n]);
+        true
+    }
+
+    /// Whether a flush is due: lines wait, or it is time to look for the reader.
+    fn due(&self, now: Instant) -> bool {
+        now.duration_since(self.flushed_at) >= RECORD_FLUSH_INTERVAL
+    }
+
+    /// Writes out the buffered lines, then reports whether the recording is over. The
+    /// supervisor reads the file once the guest is awake and unlinks it, which is
+    /// when a held-back pre-copy (see [`Config::precopy_after_record`]) may start.
+    fn flush(&mut self, now: Instant) -> Option<RecordEnd> {
+        if !self.file.buffer().is_empty() {
+            self.stats.recorder_flushes.fetch_add(1, Ordering::Relaxed);
+            let _ = self.file.flush();
+        }
+        self.flushed_at = now;
+        if self.seen.len() >= self.max {
+            self.over = Some(RecordEnd::Full);
+        } else {
+            // SAFETY: an all-zero stat is valid, and fstat fills it for this open fd.
+            // The raw syscall, as the seccomp filter allows fstat but not glibc's
+            // fstatat or std's statx.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::syscall(libc::SYS_fstat, self.file.get_ref().as_raw_fd(), &mut st) };
+            if rc == 0 && st.st_nlink == 0 {
+                self.over = Some(RecordEnd::Taken);
+            }
+        }
+        self.over
+    }
+
+    /// Ends the recording early, as its drop does at exit.
+    fn end(self, why: &RecordEnd) {
+        log::info!(
+            "uffd-internal: recording ended ({why:?}) after {} ms at {} pages",
+            self.started.elapsed().as_millis(),
+            self.seen.len()
+        );
+    }
+}
+
+impl Drop for Recorder {
+    /// Writes what is left and freezes the counters that describe the recording.
+    fn drop(&mut self) {
+        if !self.file.buffer().is_empty() {
+            self.stats.recorder_flushes.fetch_add(1, Ordering::Relaxed);
+            let _ = self.file.flush();
+        }
+        let st = &self.stats;
+        st.fault_around_pages_recording
+            .store(st.fault_around_pages.load(Ordering::Relaxed), Ordering::Relaxed);
+        st.recording.store(false, Ordering::Relaxed);
     }
 }
 
@@ -3425,6 +3574,7 @@ pub fn config_from_paths(
         chunk_server: None,
         fault_fetch_workers: 0,
         stream_read_ahead_kib: 0,
+        precopy_after_record: false,
     }
 }
 
@@ -5386,7 +5536,7 @@ mod tests {
     fn recorder_writes_one_line_per_unique_offset_in_first_touch_order() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.log");
-        let mut r = Recorder::create(&path, usize::MAX).unwrap();
+        let mut r = Recorder::create(&path, usize::MAX, Arc::default()).unwrap();
         assert!(r.record(4096));
         assert!(r.record(8192));
         assert!(!r.record(4096));
@@ -5401,7 +5551,7 @@ mod tests {
 
     #[test]
     fn recorder_create_fails_on_unwritable_path() {
-        Recorder::create(Path::new("/nonexistent/dir/access.log"), usize::MAX).unwrap_err();
+        Recorder::create(Path::new("/nonexistent/dir/access.log"), usize::MAX, Arc::default()).unwrap_err();
     }
 
     #[test]
@@ -5444,7 +5594,7 @@ mod tests {
         }];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.log");
-        let mut rec = Recorder::create(&path, usize::MAX).unwrap();
+        let mut rec = Recorder::create(&path, usize::MAX, Arc::default()).unwrap();
         let stats = Stats::default();
         // Fault at virt 0x1000_1000 → page-aligned to itself → in-region offset 0x1000
         // → file offset 0x2000 + 0x1000 = 0x3000.
@@ -5459,7 +5609,7 @@ mod tests {
     fn record_fault_drops_addr_outside_any_region() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.log");
-        let mut rec = Recorder::create(&path, usize::MAX).unwrap();
+        let mut rec = Recorder::create(&path, usize::MAX, Arc::default()).unwrap();
         let stats = Stats::default();
         record_fault(Some(&mut rec), &[], 4096, 0x1000, &stats);
         drop(rec);
@@ -5479,7 +5629,7 @@ mod tests {
         }];
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("access.log");
-        let mut rec = Recorder::create(&path, usize::MAX).unwrap();
+        let mut rec = Recorder::create(&path, usize::MAX, Arc::default()).unwrap();
         let stats = Stats::default();
         record_fault(Some(&mut rec), &mappings, 4096, 0x1000_0000, &stats);
         record_fault(Some(&mut rec), &mappings, 4096, 0x1000_0000, &stats);
@@ -5491,14 +5641,31 @@ mod tests {
     fn recorder_stops_at_its_page_cap() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rec");
-        let mut r = Recorder::create(&path, 2).unwrap();
+        let mut r = Recorder::create(&path, 2, Arc::default()).unwrap();
         assert!(r.record(0));
         assert!(!r.record(0));
         assert!(r.record(4096));
         assert!(!r.record(8192), "full");
         assert!(!r.record(0));
-        drop(r);
+        assert_eq!(r.flush(Instant::now()), Some(RecordEnd::Full));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "0\n4096\n");
+    }
+
+    #[test]
+    fn recorder_buffers_lines_until_a_flush_and_ends_once_its_file_is_unlinked() {
+        // The supervisor reads the file while Firecracker runs, then unlinks it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rec");
+        let stats = Arc::new(Stats::default());
+        let mut r = Recorder::create(&path, usize::MAX, Arc::clone(&stats)).unwrap();
+        assert!(r.record(4096) && r.record(8192));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "no write per line");
+        assert_eq!(r.flush(Instant::now()), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4096\n8192\n");
+        assert_eq!(r.flush(Instant::now()), None, "nothing to write");
+        assert_eq!(stats.recorder_flushes.load(Ordering::Relaxed), 1);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(r.flush(Instant::now()), Some(RecordEnd::Taken));
     }
 
     #[test]
@@ -5595,6 +5762,72 @@ mod tests {
         assert_eq!(rec, format!("{}\n", 9 * 4096));
         assert_eq!(st.recorded_offsets, 1);
         assert_eq!((st.faults_served, st.fault_around_pages, st.prefetch_served), (1, 3, 2));
+    }
+
+    #[test]
+    fn a_held_back_precopy_starts_once_the_reader_takes_the_recording() {
+        let ps = 4096usize;
+        let block = SKIP_ZERO_BLOCK as usize;
+        let npages = 2 * block / ps;
+        if let Err(e) = UffdBuilder::new().user_mode_only(false).create() {
+            eprintln!("skipping precopy-after-record test: userfaultfd unavailable: {e:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mem_path = dir.path().join("mem");
+        let data: Vec<u8> = (0..block / ps).flat_map(|pg| vec![(pg % 251) as u8 + 1; ps]).collect();
+        sparse_file(&mem_path, 2 * block as u64, &[]);
+        std::fs::OpenOptions::new().write(true).open(&mem_path).unwrap().write_all(&data).unwrap();
+        // The first block was resident at the snapshot and is in the page cache.
+        let mut bits = vec![0u64; npages / 64];
+        bits[..block / ps / 64].fill(u64::MAX);
+        write_resident_bitmap(&mem_path, ps, npages, &bits).unwrap();
+        let log_path = dir.path().join("access.log");
+        std::fs::write(&log_path, "").unwrap();
+        let rec_path = dir.path().join("rec");
+        let mut cfg =
+            config_from_paths(&mem_path, None, Some(&log_path), Some(&rec_path), false, false, false, 16, true);
+        cfg.precopy_after_record = true;
+        let state = GuestMemoryState {
+            regions: vec![memory::GuestMemoryRegionState {
+                base_address: 0,
+                size: 2 * block,
+                region_type: memory::GuestRegionType::Dram,
+                plugged: vec![true],
+            }],
+        };
+        let (guest, _uffd, handler) =
+            setup(cfg, &state, None, false, HugePageConfig::None, Arc::new(Vec::new())).unwrap();
+        let base = guest[0].as_ptr();
+        let read = |pg: usize| {
+            // SAFETY: the page lies within guest memory; the handler fills it.
+            unsafe { ptr::read_volatile(base.add(pg * ps)) }
+        };
+        // Held back, the pre-copy places nothing, so a resident page faults and is
+        // recorded, its fault-around block with it.
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(read(9), 10);
+        handler.drain_pending().unwrap();
+        let st = handler.stats();
+        assert_eq!((st.precopy_pages, st.recorded_offsets, st.fault_around_pages), (0, 1, 3));
+        assert_eq!(st.fault_around_pages_recording, 3);
+        assert_eq!(std::fs::read_to_string(&rec_path).unwrap(), format!("{}\n", 9 * ps));
+        assert!(st.recorder_flushes >= 1);
+
+        std::fs::remove_file(&rec_path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while handler.stats().precopy_pages == 0 {
+            assert!(Instant::now() < deadline, "pre-copy did not start");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // The recording is over: a hole page still faults, but nothing records it.
+        assert_eq!(read(block / ps + 3), 0);
+        for pg in [0, 9, 200, block / ps - 1] {
+            assert_eq!(read(pg), (pg % 251) as u8 + 1, "page {pg}");
+        }
+        handler.drain_pending().unwrap();
+        let st = handler.stats();
+        assert_eq!((st.recorded_offsets, st.fault_around_pages_recording), (1, 3));
     }
 
     /// An anonymous mapping of `total` bytes and its handler mapping, as guest memory.

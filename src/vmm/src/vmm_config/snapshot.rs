@@ -258,6 +258,12 @@ pub struct MemBackendConfig {
     /// configured and only the pages they miss are recorded, up to 128 Ki pages.
     #[serde(default)]
     pub record_to: Option<PathBuf>,
+    /// With `record_to` beside `access_log_path`, start the pre-copy `prefetch_resident`
+    /// or `eager_overlay` asks for only once the recording ends: when its file is
+    /// unlinked, it fills, or 30 s pass. Until then the pages it would place fault and
+    /// are recorded. Only meaningful for `UffdInternal`; ignored otherwise.
+    #[serde(default)]
+    pub precopy_after_record: bool,
     /// Serve guest memory while its files are still being filled: a page whose chunk
     /// is not yet local waits for the chunk server to fetch it. Only meaningful for
     /// `UffdInternal`; ignored otherwise.
