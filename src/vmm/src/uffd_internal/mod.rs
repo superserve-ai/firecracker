@@ -2321,8 +2321,8 @@ fn serve(
                         &stats,
                         fetcher.as_mut(),
                     );
-                    // A guest that keeps faulting keeps this loop going; its end, if
-                    // this reveals one, is taken up when the outer loop comes round.
+                    // A guest that keeps faulting keeps this loop going; an end this
+                    // finds is kept for the outer loop to act on.
                     if let Some(r) = recorder.as_mut() {
                         let now = Instant::now();
                         if r.due(now) {
@@ -3393,10 +3393,12 @@ struct Recorder {
     stats: Arc<Stats>,
     flushed_at: Instant,
     started: Instant,
+    /// Set once a flush finds the recording over, for the handler loop to end it.
+    over: Option<RecordEnd>,
 }
 
 /// Why a recording ended.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecordEnd {
     /// Its reader unlinked the file: whatever comes after is not read.
     Taken,
@@ -3414,9 +3416,9 @@ fn tick_recorder(
     now: Instant,
     force: bool,
 ) -> Option<Precopy> {
-    let r = recorder.as_mut().filter(|r| force || r.due(now))?;
+    let r = recorder.as_mut().filter(|r| force || r.over.is_some() || r.due(now))?;
     let waited = held.is_some() && now.duration_since(r.started) >= RECORD_PRECOPY_WAIT;
-    let why = r.flush(now).or(waited.then_some(RecordEnd::Waited))?;
+    let why = r.over.or_else(|| r.flush(now)).or(waited.then_some(RecordEnd::Waited))?;
     recorder.take()?.end(&why);
     let mut p = held.take()?;
     p.started = now;
@@ -3434,6 +3436,7 @@ impl Recorder {
             stats,
             flushed_at: Instant::now(),
             started: Instant::now(),
+            over: None,
         })
     }
 
@@ -3472,14 +3475,18 @@ impl Recorder {
         }
         self.flushed_at = now;
         if self.seen.len() >= self.max {
-            return Some(RecordEnd::Full);
+            self.over = Some(RecordEnd::Full);
+        } else {
+            // SAFETY: an all-zero stat is valid, and fstat fills it for this open fd.
+            // The raw syscall, as the seccomp filter allows fstat but not glibc's
+            // fstatat or std's statx.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::syscall(libc::SYS_fstat, self.file.get_ref().as_raw_fd(), &mut st) };
+            if rc == 0 && st.st_nlink == 0 {
+                self.over = Some(RecordEnd::Taken);
+            }
         }
-        // SAFETY: an all-zero stat is valid, and fstat fills it for this open fd. The
-        // raw syscall, as the seccomp filter allows fstat but not glibc's fstatat or
-        // std's statx.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::syscall(libc::SYS_fstat, self.file.get_ref().as_raw_fd(), &mut st) };
-        (rc == 0 && st.st_nlink == 0).then_some(RecordEnd::Taken)
+        self.over
     }
 
     /// Ends the recording early, as its drop does at exit.
