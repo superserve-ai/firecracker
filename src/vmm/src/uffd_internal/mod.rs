@@ -2320,7 +2320,15 @@ fn serve(
                         &mut deferred,
                         &stats,
                         fetcher.as_mut(),
-                    )
+                    );
+                    // A guest that keeps faulting keeps this loop going; its end, if
+                    // this reveals one, is taken up when the outer loop comes round.
+                    if let Some(r) = recorder.as_mut() {
+                        let now = Instant::now();
+                        if r.due(now) {
+                            let _ = r.flush(now);
+                        }
+                    }
                 }
                 Ok(None) => break,
                 Err(UffdCrateError::SystemError(e))
