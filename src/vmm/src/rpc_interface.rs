@@ -1321,6 +1321,7 @@ mod tests {
                     prefetch_resident: false,
                     fault_fetch_workers: 0,
                     stream_read_ahead_kib: 0,
+                    precopy_after_record: false,
                     transparent_huge_pages: false,
                     hole_huge_pages: false,
                     backend_path: PathBuf::new(),

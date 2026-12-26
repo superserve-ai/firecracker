@@ -63,6 +63,8 @@ use vmm_sys_util::eventfd::EventFd;
 /// fault-fetch-workers: `LoadSnapshot` accepts `mem_backend.fault_fetch_workers`, likewise.
 /// stream-read-ahead: `LoadSnapshot` accepts `mem_backend.stream_read_ahead_kib`, likewise,
 /// and `GET /uffd/stats` returns `read_ahead_pages`.
+/// precopy-after-record: `LoadSnapshot` accepts `mem_backend.precopy_after_record`, and
+/// `GET /uffd/stats` returns `recorder_flushes` and `fault_around_pages_recording`.
 /// snapshot-compat-N: this build reads exactly the snapshots another build with the same N
 /// writes. Bump N on any change to what a snapshot contains or how it is read.
 pub(crate) const CAPABILITIES: &[&str] = &[
@@ -86,6 +88,7 @@ pub(crate) const CAPABILITIES: &[&str] = &[
     "record-misses",
     "fault-fetch-workers",
     "stream-read-ahead",
+    "precopy-after-record",
     "snapshot-compat-1",
 ];
 
