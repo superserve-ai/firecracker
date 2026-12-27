@@ -1205,6 +1205,7 @@ mod tests {
                 expected_generation: None,
                 record_resident: false,
                 skip_fsync: false,
+                mem_dump_threads: None,
             },
         )));
         #[cfg(target_arch = "x86_64")]

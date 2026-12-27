@@ -1800,6 +1800,12 @@ definitions:
           directory). Disk state stays durable as before - drives are flushed, and the
           block map side-car and block delta files are synced. Support is advertised by
           the snapshot-skip-fsync capability in `firecracker --version`.
+      mem_dump_threads:
+        type: integer
+        minimum: 1
+        description: Threads that write the dirty pages of a Diff snapshot, the API
+          thread included; values above 64 use 64. One when unset. Support is advertised
+          by the mem-dump-threads capability in `firecracker --version`.
 
   NetworkOverride:
     type: object

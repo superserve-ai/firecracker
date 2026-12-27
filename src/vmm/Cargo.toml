@@ -88,5 +88,9 @@ harness = false
 name = "memory_access"
 harness = false
 
+[[bench]]
+name = "dirty_dump"
+harness = false
+
 [lints]
 workspace = true

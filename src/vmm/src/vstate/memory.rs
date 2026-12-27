@@ -8,6 +8,7 @@
 use std::fs::File;
 use std::io::SeekFrom;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bitvec::vec::BitVec;
@@ -242,111 +243,111 @@ impl<'a> GuestMemorySlot<'a> {
         Ok(())
     }
 
-    /// Dumps the dirty pages in this slot onto the writer.
+    /// Writes the dirty pages of bitmap words `words` into `file`, the slot starting at
+    /// `file_offset`, one positional write per contiguous run. Returns which pages of those
+    /// words it wrote, one word per bitmap word, and how many writes it made.
     ///
-    /// Every page written is also recorded in `dumped_pages` at bit index
-    /// `base_page + page index within the slot`, so the caller gets the exact
-    /// set of file pages this dump produced (the same kvm|firecracker dirty
-    /// predicate that decides what gets written — kept in one place so the
-    /// two can't drift).
-    ///
-    /// With `zero_skip`, an all-zero page in a zero-base sub-slot is neither written nor
-    /// recorded: it still reads as the zero hole it was restored from. A dirty page of the
-    /// guest `discarded` ranges is written only if it no longer reads zero; the caller has
-    /// holed those ranges.
+    /// A page is dirty if KVM or Firecracker logged it. With `zero_skip`, an all-zero page in
+    /// a zero-base sub-slot is neither written nor recorded: it still reads as the zero hole
+    /// it was restored from. A dirty page of the guest `discarded` ranges is written only if
+    /// it no longer reads zero; the caller has holed those ranges.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn dump_dirty<T: WriteVolatile + std::io::Seek>(
+    fn dump_dirty_words(
         &self,
-        writer: &mut T,
+        file: &File,
+        file_offset: usize,
         kvm_bitmap: &[u64],
+        words: std::ops::Range<usize>,
         page_size: usize,
-        base_page: usize,
-        dumped_pages: &mut [u64],
         zero_skip: bool,
         discarded: &[(u64, u64)],
-    ) -> Result<(), MemoryError> {
+    ) -> Result<(Vec<u64>, u64), MemoryError> {
         let firecracker_bitmap = self.slice.bitmap();
-        let mut write_size = 0;
-        let mut skip_size = 0;
-        let mut dirty_batch_start = 0;
-
-        let expected_bitmap_array_len = (self.slice.len() / page_size).div_ceil(64);
-        if kvm_bitmap.len() > expected_bitmap_array_len {
-            return Err(MemoryError::DirtyBitmapTooLarge);
-        } else if kvm_bitmap.len() < expected_bitmap_array_len {
-            return Err(MemoryError::DirtyBitmapTooSmall);
-        }
-
-        for (i, v) in kvm_bitmap.iter().enumerate() {
-            for j in 0..64 {
-                let is_kvm_page_dirty = ((v >> j) & 1u64) != 0u64;
-                let page_offset = ((i * 64) + j) * page_size;
-                let is_firecracker_page_dirty = firecracker_bitmap.dirty_at(page_offset);
-
-                // We process 64 pages at a time, however the number of pages
-                // in the slot might not be a multiple of 64. We need to break
-                // once we go past the last page that is actually part of the
-                // region.
-                if page_offset >= self.slice.len() {
-                    // Ensure there are no more dirty bits after this point
-                    if (v >> j) != 0 {
-                        return Err(MemoryError::DirtyBitmapTooLarge);
-                    }
-                    break;
-                }
-
-                // A discarded page reads zero until written and every write sets a dirty bit,
-                // so only a dirty one is read: rewritten since the discard, it overrides the hole.
-                let write_page = (is_kvm_page_dirty || is_firecracker_page_dirty)
-                    && if in_ranges(discarded, self.guest_addr.raw_value() + page_offset as u64) {
-                        !self.zero_page(page_offset, page_size)
-                    } else {
-                        !(zero_skip && self.hole_zero_page(page_offset, page_size))
-                    };
-                if write_page {
-                    let file_page = base_page + (i * 64) + j;
-                    dumped_pages[file_page >> 6] |= 1u64 << (file_page & 63);
-                    // We are at the start of a new batch of dirty pages.
-                    if skip_size > 0 {
-                        // Seek forward over the unmodified pages.
-                        let offset = skip_size
-                            .try_into()
-                            .map_err(|_| MemoryError::SlotSizeTooLarge)?;
-                        writer
-                            .seek(SeekFrom::Current(offset))
-                            .map_err(MemoryError::SeekError)?;
-                        dirty_batch_start = page_offset;
-                        skip_size = 0;
-                    }
-                    write_size += page_size;
-                } else {
-                    // We are at the end of a batch of dirty pages.
-                    if write_size > 0 {
-                        // Dump the dirty pages.
-                        let slice = &self.slice.subslice(dirty_batch_start, write_size)?;
-                        writer.write_all_volatile(slice)?;
-                        write_size = 0;
-                    }
-                    skip_size += page_size;
+        let pages = self.slice.len() / page_size;
+        let mut dumped = vec![0u64; words.len()];
+        let mut writes = 0;
+        let mut run: Option<(usize, usize)> = None;
+        for (k, i) in words.enumerate() {
+            let mut dirty = kvm_bitmap[i];
+            for j in 0..(pages - i * 64).min(64) {
+                if firecracker_bitmap.dirty_at((i * 64 + j) * page_size) {
+                    dirty |= 1 << j;
                 }
             }
+            while dirty != 0 {
+                let j = dirty.trailing_zeros() as usize;
+                dirty &= dirty - 1;
+                let page = i * 64 + j;
+                let offset = page * page_size;
+                // A discarded page reads zero until written and every write sets a dirty bit,
+                // so only a dirty one is read: rewritten since the discard, it overrides the hole.
+                let write_page =
+                    if in_ranges(discarded, self.guest_addr.raw_value() + offset as u64) {
+                        !self.zero_page(offset, page_size)
+                    } else {
+                        !(zero_skip && self.hole_zero_page(offset, page_size))
+                    };
+                if !write_page {
+                    continue;
+                }
+                dumped[k] |= 1 << j;
+                run = match run {
+                    Some((first, end)) if end == page => Some((first, page + 1)),
+                    Some(prev) => {
+                        self.write_pages_at(file, file_offset, prev, page_size)?;
+                        writes += 1;
+                        Some((page, page + 1))
+                    }
+                    None => Some((page, page + 1)),
+                };
+            }
         }
-
-        if write_size > 0 {
-            writer.write_all_volatile(&self.slice.subslice(dirty_batch_start, write_size)?)?;
+        if let Some(prev) = run {
+            self.write_pages_at(file, file_offset, prev, page_size)?;
+            writes += 1;
         }
+        Ok((dumped, writes))
+    }
 
-        // Advance the cursor even if the trailing pages are clean, so that the
-        // next slot starts writing at the correct offset.
-        if skip_size > 0 {
-            let offset = skip_size
-                .try_into()
-                .map_err(|_| MemoryError::SlotSizeTooLarge)?;
-            writer
-                .seek(SeekFrom::Current(offset))
-                .map_err(MemoryError::SeekError)?;
+    /// Writes slot pages `[first, end)` at their place in `file`, the slot starting at
+    /// `file_offset`, without moving the file position, so workers can share the file.
+    fn write_pages_at(
+        &self,
+        file: &File,
+        file_offset: usize,
+        (first, end): (usize, usize),
+        page_size: usize,
+    ) -> Result<(), MemoryError> {
+        use std::os::fd::AsRawFd;
+        let len = (end - first) * page_size;
+        let at = file_offset + first * page_size;
+        let mut done = 0;
+        while done < len {
+            // SAFETY: the range lies within the slice, and the VM is paused.
+            let n = unsafe {
+                libc::pwrite64(
+                    file.as_raw_fd(),
+                    self.slice
+                        .ptr_guard()
+                        .as_ptr()
+                        .add(first * page_size + done)
+                        .cast(),
+                    len - done,
+                    i64::try_from(at + done).map_err(|_| MemoryError::OffsetTooLarge)?,
+                )
+            };
+            let err = match n {
+                0 => std::io::Error::from(std::io::ErrorKind::WriteZero),
+                n if n > 0 => {
+                    done += n.unsigned_abs();
+                    continue;
+                }
+                _ => std::io::Error::last_os_error(),
+            };
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(vm_memory::VolatileMemoryError::IOError(err).into());
+            }
         }
-
         Ok(())
     }
 
@@ -952,19 +953,19 @@ where
         self.dump(writer, &[(0, u64::MAX)])
     }
 
-    /// Dumps all pages of GuestMemoryMmap present in `dirty_bitmap` to a writer.
+    /// Writes all pages of GuestMemoryMmap present in `dirty_bitmap` at their offsets in
+    /// `file`, on up to `threads` threads, the calling one included.
     ///
-    /// Returns the exact set of file pages this dump wrote, as a bitmap over
-    /// the memory file's pages (one bit per host page, LSB-first per word).
-    /// `zero_skip` leaves out all-zero pages of zero-base sub-slots, and every
-    /// all-zero page of the sorted guest `discarded` ranges is left out too.
-    fn dump_dirty<T: WriteVolatile + std::io::Seek>(
+    /// `zero_skip` leaves out all-zero pages of zero-base sub-slots, and every all-zero
+    /// page of the sorted guest `discarded` ranges is left out too.
+    fn dump_dirty(
         &self,
-        writer: &mut T,
+        file: &File,
         dirty_bitmap: &DirtyBitmap,
         zero_skip: bool,
         discarded: &[(u64, u64)],
-    ) -> Result<Vec<u64>, MemoryError>;
+        threads: usize,
+    ) -> Result<DirtyDump, MemoryError>;
 
     /// Resets all the memory region bitmaps
     fn reset_dirty(&self);
@@ -998,6 +999,158 @@ where
 
     /// Starts a new interval for incremental snapshots.
     fn clear_pending_discards(&self);
+}
+
+/// What [`GuestMemoryExtension::dump_dirty`] wrote.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DirtyDump {
+    /// The file pages written, one bit per host page, LSB-first per word.
+    pub pages: Vec<u64>,
+    /// Write calls made: one per contiguous run of a work unit.
+    pub writes: u64,
+    /// Threads that wrote, the calling one included.
+    pub threads: usize,
+}
+
+/// Most threads a dirty dump uses.
+pub const MAX_DUMP_THREADS: usize = 64;
+/// Bitmap words per unit of dump work: 64 MiB of 4 KiB pages, so a skewed dirty set still
+/// spreads over the threads, while claims stay rare.
+const DUMP_UNIT_WORDS: usize = 256;
+
+/// One unit of dump work: bitmap words of a plugged slot.
+struct DumpUnit<'a> {
+    slot: usize,
+    file_offset: usize,
+    kvm_bitmap: &'a [u64],
+    words: std::ops::Range<usize>,
+}
+
+/// The slots of guest memory, in file order, for the dump threads to share.
+struct DumpSlots<'a>(Vec<(GuestMemorySlot<'a>, bool)>);
+
+// SAFETY: the dump threads only read guest memory, and the VM is paused while they run.
+unsafe impl Sync for DumpSlots<'_> {}
+
+fn dump_dirty_slots(
+    mem: &GuestMemoryMmap,
+    file: &File,
+    dirty_bitmap: &DirtyBitmap,
+    zero_skip: bool,
+    discarded: &[(u64, u64)],
+    threads: usize,
+) -> Result<DirtyDump, MemoryError> {
+    let page_size = get_page_size().map_err(MemoryError::PageSize)?;
+    let slots = DumpSlots(mem.iter().flat_map(|region| region.slots()).collect());
+    // Every bitmap is checked before anything is written.
+    let mut units = Vec::new();
+    let mut file_offset = 0;
+    for (i, (mem_slot, plugged)) in slots.0.iter().enumerate() {
+        if *plugged {
+            let kvm_bitmap = dirty_bitmap
+                .get(&mem_slot.slot)
+                .ok_or(MemoryError::DirtyBitmapNotFound(mem_slot.slot))?;
+            check_dirty_bitmap(kvm_bitmap, mem_slot.slice.len() / page_size)?;
+            for start in (0..kvm_bitmap.len()).step_by(DUMP_UNIT_WORDS) {
+                units.push(DumpUnit {
+                    slot: i,
+                    file_offset,
+                    kvm_bitmap,
+                    words: start..(start + DUMP_UNIT_WORDS).min(kvm_bitmap.len()),
+                });
+            }
+        }
+        file_offset += mem_slot.slice.len();
+    }
+
+    let slots = &slots;
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let work = || {
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let Some(unit) = units.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            let written = slots.0[unit.slot].0.dump_dirty_words(
+                file,
+                unit.file_offset,
+                unit.kvm_bitmap,
+                unit.words.clone(),
+                page_size,
+                zero_skip,
+                discarded,
+            );
+            match written {
+                Ok((pages, writes)) => done.push((unit, pages, writes)),
+                Err(err) => {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(done)
+    };
+    let threads = threads.clamp(1, MAX_DUMP_THREADS).min(units.len().max(1));
+    let results = std::thread::scope(|scope| {
+        // A thread that fails to start leaves its share to the others.
+        let spawned: Vec<_> = (1..threads)
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
+        let mut results = vec![work()];
+        for handle in spawned {
+            results.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        results
+    });
+
+    let mut dump = DirtyDump {
+        pages: vec![0u64; (file_offset / page_size).div_ceil(64)],
+        writes: 0,
+        threads: results.len(),
+    };
+    for done in results {
+        for (unit, pages, writes) in done? {
+            dump.writes += writes;
+            let first = unit.file_offset / page_size + unit.words.start * 64;
+            for (k, word) in pages.into_iter().enumerate() {
+                or_bits(&mut dump.pages, first + k * 64, word);
+            }
+        }
+    }
+    Ok(dump)
+}
+
+/// Checks that `kvm_bitmap` has exactly the words of a slot of `pages` pages, and no bit set
+/// past its last page.
+fn check_dirty_bitmap(kvm_bitmap: &[u64], pages: usize) -> Result<(), MemoryError> {
+    let words = pages.div_ceil(64);
+    if kvm_bitmap.len() > words {
+        return Err(MemoryError::DirtyBitmapTooLarge);
+    } else if kvm_bitmap.len() < words {
+        return Err(MemoryError::DirtyBitmapTooSmall);
+    }
+    let tail = pages % 64;
+    if tail != 0 && kvm_bitmap.last().is_some_and(|w| w >> tail != 0) {
+        return Err(MemoryError::DirtyBitmapTooLarge);
+    }
+    Ok(())
+}
+
+/// ORs the 64 bits of `word` into `bits`, starting at bit `first`.
+fn or_bits(bits: &mut [u64], first: usize, word: u64) {
+    let (i, shift) = (first / 64, first % 64);
+    if word == 0 {
+        return;
+    }
+    bits[i] |= word << shift;
+    if shift != 0 && word >> (64 - shift) != 0 {
+        bits[i + 1] |= word >> (64 - shift);
+    }
 }
 
 /// Whether guest `addr` lies in one of the sorted, disjoint `ranges`.
@@ -1085,57 +1238,21 @@ impl GuestMemoryExtension for GuestMemoryMmap {
             })
     }
 
-    /// Dumps all pages of GuestMemoryMmap present in `dirty_bitmap` to a writer.
-    fn dump_dirty<T: WriteVolatile + std::io::Seek>(
+    fn dump_dirty(
         &self,
-        writer: &mut T,
+        file: &File,
         dirty_bitmap: &DirtyBitmap,
         zero_skip: bool,
         discarded: &[(u64, u64)],
-    ) -> Result<Vec<u64>, MemoryError> {
+        threads: usize,
+    ) -> Result<DirtyDump, MemoryError> {
         let page_size = get_page_size().map_err(MemoryError::PageSize)?;
-        let total_len: usize = self
-            .iter()
-            .flat_map(|region| region.slots())
-            .map(|(mem_slot, _)| mem_slot.slice.len())
-            .sum();
-        let mut dumped_pages = vec![0u64; (total_len / page_size).div_ceil(64)];
-
-        let mut file_offset = 0usize;
-        let write_result =
-            self.iter()
-                .flat_map(|region| region.slots())
-                .try_for_each(|(mem_slot, plugged)| {
-                    if !plugged {
-                        let ilen = i64::try_from(mem_slot.slice.len())
-                            .map_err(|_| MemoryError::SlotSizeTooLarge)?;
-                        writer
-                            .seek(SeekFrom::Current(ilen))
-                            .map_err(MemoryError::SeekError)?;
-                    } else {
-                        let kvm_bitmap = dirty_bitmap
-                            .get(&mem_slot.slot)
-                            .ok_or(MemoryError::DirtyBitmapNotFound(mem_slot.slot))?;
-                        mem_slot.dump_dirty(
-                            writer,
-                            kvm_bitmap,
-                            page_size,
-                            file_offset / page_size,
-                            &mut dumped_pages,
-                            zero_skip,
-                            discarded,
-                        )?;
-                    }
-                    file_offset += mem_slot.slice.len();
-                    Ok(())
-                });
-
-        if let Err(err) = write_result {
-            self.store_dirty_bitmap(dirty_bitmap, page_size);
-            return Err(err);
+        let dumped = dump_dirty_slots(self, file, dirty_bitmap, zero_skip, discarded, threads);
+        match dumped {
+            Ok(_) => self.reset_dirty(),
+            Err(_) => self.store_dirty_bitmap(dirty_bitmap, page_size),
         }
-        self.reset_dirty();
-        Ok(dumped_pages)
+        dumped
     }
 
     /// Resets all the memory region bitmaps
@@ -1482,9 +1599,11 @@ mod tests {
             .unwrap();
         // Untracked memory is unlogged without being a hole: a page changed to zeros is dumped.
         let bitmap = HashMap::from([(0, vec![0b10])]);
-        let mut file = TempFile::new().unwrap().into_file();
-        let dumped = guest_memory.dump_dirty(&mut file, &bitmap, true, &[]).unwrap();
-        assert_eq!(dumped, vec![0b10]);
+        let file = TempFile::new().unwrap().into_file();
+        let dumped = guest_memory
+            .dump_dirty(&file, &bitmap, true, &[], 1)
+            .unwrap();
+        assert_eq!(dumped.pages, vec![0b10]);
     }
 
     #[test]
@@ -1527,9 +1646,9 @@ mod tests {
             let mut file = TempFile::new().unwrap().into_file();
             file.set_len(page_size as u64 * 4).unwrap();
             let dumped = guest_memory
-                .dump_dirty(&mut file, &bitmap, zero_skip, &[])
+                .dump_dirty(&file, &bitmap, zero_skip, &[], 1)
                 .unwrap();
-            assert_eq!(dumped, vec![if zero_skip { 0b1001 } else { 0b1101 }]);
+            assert_eq!(dumped.pages, vec![if zero_skip { 0b1001 } else { 0b1101 }]);
 
             let mut back = vec![0u8; page_size];
             file.seek(SeekFrom::Start(page_size as u64 * 3)).unwrap();
@@ -1605,12 +1724,12 @@ mod tests {
         assert_eq!(discarded, vec![(0, size as u64)]);
 
         let bitmap = HashMap::from([(0, vec![0u64; (size / page_size).div_ceil(64)])]);
-        let mut diff = TempFile::new().unwrap().into_file();
+        let diff = TempFile::new().unwrap().into_file();
         diff.set_len(size as u64).unwrap();
         let dumped = guest_memory
-            .dump_dirty(&mut diff, &bitmap, false, &discarded)
+            .dump_dirty(&diff, &bitmap, false, &discarded, 1)
             .unwrap();
-        assert!(dumped.iter().all(|&w| w == 0));
+        assert!(dumped.pages.iter().all(|&w| w == 0));
         assert_eq!(diff.metadata().unwrap().blocks(), 0);
         // Reading a discarded page to check it is zero would fault it in.
         assert_eq!(resident_pages(&guest_memory, GuestAddress(0), size), 0);
@@ -1657,9 +1776,9 @@ mod tests {
         let mut diff = TempFile::new().unwrap().into_file();
         diff.set_len(page_size as u64 * 4).unwrap();
         let dumped = guest_memory
-            .dump_dirty(&mut diff, &bitmap, false, &discarded)
+            .dump_dirty(&diff, &bitmap, false, &discarded, 1)
             .unwrap();
-        assert_eq!(dumped, vec![0b0101]);
+        assert_eq!(dumped.pages, vec![0b0101]);
         assert_eq!(resident_pages(&guest_memory, page(1), page_size), 0);
 
         let mut full = TempFile::new().unwrap().into_file();
@@ -1953,6 +2072,264 @@ mod tests {
     }
 
     #[test]
+    fn test_or_bits_spans_words() {
+        let mut bits = vec![0u64; 3];
+        or_bits(&mut bits, 0, 0b101);
+        or_bits(&mut bits, 62, 0b1111);
+        or_bits(&mut bits, 128, u64::MAX);
+        assert_eq!(bits, vec![0b101 | (0b11 << 62), 0b11, u64::MAX]);
+        // A word whose high bits are clear stays out of the next word, which may not exist.
+        or_bits(&mut bits, 130, 1);
+        assert_eq!(bits[2], u64::MAX);
+    }
+
+    #[test]
+    fn test_check_dirty_bitmap_rejects_bits_past_the_slot() {
+        check_dirty_bitmap(&[u64::MAX, 0b111], 67).unwrap();
+        assert!(matches!(
+            check_dirty_bitmap(&[0, 0b1000], 67),
+            Err(MemoryError::DirtyBitmapTooLarge)
+        ));
+        assert!(matches!(
+            check_dirty_bitmap(&[0], 67),
+            Err(MemoryError::DirtyBitmapTooSmall)
+        ));
+        check_dirty_bitmap(&[u64::MAX], 64).unwrap();
+    }
+
+    #[test]
+    fn test_dump_dirty_coalesces_runs_within_a_unit() {
+        let ps = get_page_size().unwrap();
+        let pages = DUMP_UNIT_WORDS * 64 * 2;
+        let mem = into_region_ext(
+            anonymous(
+                [(GuestAddress(0), pages * ps)].into_iter(),
+                true,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        );
+        mem.reset_dirty();
+        let mut bitmap = vec![0u64; pages / 64];
+        // Pages 0-1 and 3, then a run across the boundary of the first two units.
+        bitmap[0] = 0b1011;
+        bitmap[DUMP_UNIT_WORDS - 1] = u64::MAX;
+        bitmap[DUMP_UNIT_WORDS] = u64::MAX;
+        let file = TempFile::new().unwrap().into_file();
+        for threads in [1, 2] {
+            let dump = mem
+                .dump_dirty(
+                    &file,
+                    &HashMap::from([(0, bitmap.clone())]),
+                    false,
+                    &[],
+                    threads,
+                )
+                .unwrap();
+            assert_eq!(dump.pages, bitmap);
+            assert_eq!((dump.writes, dump.threads), (4, threads));
+        }
+    }
+
+    #[test]
+    fn test_failed_dump_dirty_keeps_dirty_pages() {
+        let ps = get_page_size().unwrap();
+        let pages = DUMP_UNIT_WORDS * 64 * 4;
+        let mem = into_region_ext(
+            anonymous(
+                [(GuestAddress(0), pages * ps)].into_iter(),
+                true,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        );
+        mem.reset_dirty();
+        let mut bitmap = vec![0u64; pages / 64];
+        for word in bitmap.iter_mut().step_by(DUMP_UNIT_WORDS / 2) {
+            *word = 1;
+        }
+        let read_only = TempFile::new().unwrap();
+        let file = File::open(read_only.as_path()).unwrap();
+        let err = mem
+            .dump_dirty(&file, &HashMap::from([(0, bitmap.clone())]), false, &[], 4)
+            .unwrap_err();
+        assert!(
+            matches!(err, MemoryError::VolatileMemoryError(_)),
+            "{err:?}"
+        );
+        // The pages the failed dump consumed are dirty for the next one.
+        let region = mem.iter().next().unwrap();
+        for page in 0..pages {
+            let dirty = bitmap[page / 64] >> (page % 64) & 1 != 0;
+            assert_eq!(region.bitmap().dirty_at(page * ps), dirty, "page {page}");
+        }
+    }
+
+    /// The file and page set `dump_dirty` must produce, from a page-at-a-time model.
+    fn dump_dirty_model(
+        mem: &GuestMemoryMmap,
+        bitmap: &DirtyBitmap,
+        zero_skip: bool,
+        discarded: &[(u64, u64)],
+    ) -> (Vec<u8>, Vec<u64>) {
+        let ps = get_page_size().unwrap();
+        let (mut file, mut pages) = (Vec::new(), Vec::new());
+        for (slot, _) in mem.iter().flat_map(|r| r.slots()) {
+            let kvm = &bitmap[&slot.slot];
+            for page in 0..slot.slice.len() / ps {
+                let mut bytes = vec![0u8; ps];
+                slot.slice
+                    .subslice(page * ps, ps)
+                    .unwrap()
+                    .copy_to(&mut bytes);
+                let zero = bytes.iter().all(|&b| b == 0);
+                let addr = slot.guest_addr.raw_value() + (page * ps) as u64;
+                let zero_base = slot
+                    .sub_slots
+                    .iter()
+                    .any(|s| s.zero_base && (s.offset..s.offset + s.len).contains(&(page * ps)));
+                let dirty = kvm[page / 64] >> (page % 64) & 1 != 0
+                    || slot.slice.bitmap().dirty_at(page * ps);
+                let write = dirty
+                    && if in_ranges(discarded, addr) {
+                        !zero
+                    } else {
+                        !(zero_skip && zero_base && zero)
+                    };
+                pages.push(write);
+                file.extend(if write { bytes } else { vec![0u8; ps] });
+            }
+        }
+        let mut words = vec![0u64; pages.len().div_ceil(64)];
+        for (i, _) in pages.iter().enumerate().filter(|(_, w)| **w) {
+            words[i / 64] |= 1 << (i % 64);
+        }
+        (file, words)
+    }
+
+    #[test]
+    fn test_parallel_dump_dirty_matches_model() {
+        let ps = get_page_size().unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Slot sizes that are no multiple of 64 pages put later slots at unaligned file
+        // pages, and the first slot spans several work units.
+        let sizes = [DUMP_UNIT_WORDS * 64 * 2 + 64 * 40 + 13, 77, 600];
+        let mut addr = 0;
+        let mut layout = Vec::new();
+        for pages in sizes {
+            layout.push((GuestAddress(addr), pages * ps));
+            addr += ((pages + 1) * ps) as u64;
+        }
+        let mut regions: Vec<_> = anonymous(layout.into_iter(), true, HugePageConfig::None)
+            .unwrap()
+            .into_iter()
+            .zip(0u32..)
+            .map(|(r, slot)| GuestRegionMmapExt::dram_from_mmap_region(r, slot * 2))
+            .collect();
+        // The last slot restores a snapshot whose upper part was a zero hole.
+        regions[2].sub_slots = vec![
+            KvmSubSlot {
+                slot: 4,
+                offset: 0,
+                len: 200 * ps,
+                logged: true,
+                zero_base: false,
+            },
+            KvmSubSlot {
+                slot: 5,
+                offset: 200 * ps,
+                len: 400 * ps,
+                logged: false,
+                zero_base: true,
+            },
+        ];
+        let mem = GuestMemoryMmap::from_regions(regions).unwrap();
+        let starts: Vec<u64> = mem.iter().map(|r| r.start_addr().raw_value()).collect();
+        let page = |region: usize, i: usize| GuestAddress(starts[region] + (i * ps) as u64);
+
+        for round in 0..4 {
+            // Dense runs, sparse pages and zeroed pages, then a balloon discard of a range
+            // the guest partly writes again.
+            for (region, &pages) in sizes.iter().enumerate() {
+                for i in 0..pages {
+                    let r = rand();
+                    if (i / 32) % 3 == 0 || r % 7 == 0 {
+                        let fill = if r % 5 == 0 { 0 } else { r.to_le_bytes()[1] | 1 };
+                        mem.write(&vec![fill; ps], page(region, i)).unwrap();
+                    }
+                }
+            }
+            mem.discard_free_range(page(0, 1000), 3000 * ps).unwrap();
+            mem.reset_dirty();
+            for i in (1000..4000).step_by(17) {
+                mem.write(&vec![if i % 2 == 0 { 0 } else { 9 }; ps], page(0, i)).unwrap();
+            }
+            let discarded = mem.discarded_ranges(SnapshotType::Diff);
+            // KVM logs a random set; Firecracker's bitmap holds the writes above plus a few.
+            let mut bitmap = DirtyBitmap::new();
+            for (slot, _) in mem.iter().flat_map(|r| r.slots()) {
+                let pages = slot.slice.len() / ps;
+                let mut words: Vec<u64> = (0..pages.div_ceil(64))
+                    .map(|_| match rand() % 4 {
+                        0 => 0,
+                        1 => u64::MAX,
+                        _ => rand() & rand(),
+                    })
+                    .collect();
+                if !pages.is_multiple_of(64) {
+                    *words.last_mut().unwrap() &= (1 << (pages % 64)) - 1;
+                }
+                bitmap.insert(slot.slot, words);
+            }
+            for i in (0..600).step_by(11) {
+                mem.mark_dirty(page(2, i), ps);
+            }
+            let fc_dirty: Vec<(GuestAddress, usize)> = mem
+                .iter()
+                .enumerate()
+                .flat_map(|(r, region)| {
+                    (0..sizes[r])
+                        .filter(|&i| region.bitmap().dirty_at(i * ps))
+                        .map(move |i| (r, i))
+                        .collect::<Vec<_>>()
+                })
+                .map(|(r, i)| (page(r, i), ps))
+                .collect();
+
+            let zero_skip = round % 2 == 0;
+            let (want_file, want_pages) = dump_dirty_model(&mem, &bitmap, zero_skip, &discarded);
+            let written = want_pages
+                .iter()
+                .map(|w| w.count_ones() as u64)
+                .sum::<u64>();
+            let mut writes = None;
+            for threads in [1, 2, 3, 8] {
+                for &(addr, len) in &fc_dirty {
+                    mem.mark_dirty(addr, len);
+                }
+                let mut file = TempFile::new().unwrap().into_file();
+                file.set_len(want_file.len() as u64).unwrap();
+                let dump = mem
+                    .dump_dirty(&file, &bitmap, zero_skip, &discarded, threads)
+                    .unwrap();
+                assert_eq!(dump.pages, want_pages, "round {round}, {threads} threads");
+                assert_eq!(*writes.get_or_insert(dump.writes), dump.writes);
+                let mut got = Vec::new();
+                file.read_to_end(&mut got).unwrap();
+                assert!(got == want_file, "round {round}, {threads} threads");
+                // Pages not written stay holes.
+                assert_eq!(file.metadata().unwrap().blocks() * 512, written * ps as u64);
+            }
+        }
+    }
+
+    #[test]
     fn test_dump_dirty() {
         let page_size = get_page_size().unwrap();
 
@@ -1995,12 +2372,12 @@ mod tests {
         kvm_dirty_bitmap.insert(0, vec![0b01]);
         kvm_dirty_bitmap.insert(1, vec![0b10]);
 
-        let mut file = TempFile::new().unwrap().into_file();
+        let file = TempFile::new().unwrap().into_file();
         let dumped = guest_memory
-            .dump_dirty(&mut file, &kvm_dirty_bitmap, false, &[])
+            .dump_dirty(&file, &kvm_dirty_bitmap, false, &[], 1)
             .unwrap();
         // kvm ∪ firecracker bitmaps cover all 4 file pages on the first dump.
-        assert_eq!(dumped, vec![0b1111]);
+        assert_eq!(dumped.pages, vec![0b1111]);
 
         // We can restore from this because this is the first dirty dump.
         let restored_guest_memory =
@@ -2038,10 +2415,10 @@ mod tests {
         kvm_dirty_bitmap.insert(1, vec![0b10]);
 
         let dumped = guest_memory
-            .dump_dirty(&mut reader, &kvm_dirty_bitmap, false, &[])
+            .dump_dirty(&reader, &kvm_dirty_bitmap, false, &[], 1)
             .unwrap();
         // File pages 0 (kvm), 1 (firecracker), 3 (kvm) were written; page 2 is a hole.
-        assert_eq!(dumped, vec![0b1011]);
+        assert_eq!(dumped.pages, vec![0b1011]);
 
         // Check that only the dirty regions are dumped.
         let mut diff_file_content = Vec::new();
@@ -2075,10 +2452,10 @@ mod tests {
 
         let mut reader = file.into_file();
         let dumped = guest_memory
-            .dump_dirty(&mut reader, &kvm_dirty_bitmap, false, &[])
+            .dump_dirty(&reader, &kvm_dirty_bitmap, false, &[], 1)
             .unwrap();
         // Only the firecracker bitmap is dirty this round: file pages 0 and 2.
-        assert_eq!(dumped, vec![0b0101]);
+        assert_eq!(dumped.pages, vec![0b0101]);
 
         // Check that only the dirty regions are dumped.
         let mut diff_file_content = Vec::new();
@@ -2106,19 +2483,19 @@ mod tests {
         kvm_dirty_bitmap.insert(0, vec![0b1, 0b01]);
         kvm_dirty_bitmap.insert(1, vec![0b10]);
         assert!(matches!(
-            guest_memory.dump_dirty(&mut reader, &kvm_dirty_bitmap, false, &[]),
+            guest_memory.dump_dirty(&reader, &kvm_dirty_bitmap, false, &[], 1),
             Err(MemoryError::DirtyBitmapTooLarge)
         ));
         kvm_dirty_bitmap.insert(0, vec![0b01]);
         kvm_dirty_bitmap.insert(1, vec![0b110]);
         assert!(matches!(
-            guest_memory.dump_dirty(&mut reader, &kvm_dirty_bitmap, false, &[]),
+            guest_memory.dump_dirty(&reader, &kvm_dirty_bitmap, false, &[], 1),
             Err(MemoryError::DirtyBitmapTooLarge)
         ));
         kvm_dirty_bitmap.insert(0, vec![]);
         kvm_dirty_bitmap.insert(1, vec![0b10]);
         assert!(matches!(
-            guest_memory.dump_dirty(&mut reader, &kvm_dirty_bitmap, false, &[]),
+            guest_memory.dump_dirty(&reader, &kvm_dirty_bitmap, false, &[], 1),
             Err(MemoryError::DirtyBitmapTooSmall)
         ));
     }

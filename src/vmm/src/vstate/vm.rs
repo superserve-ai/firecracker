@@ -76,6 +76,8 @@ pub(crate) struct DumpStats {
     pub fsync: std::time::Duration,
     /// Closing the memory file, which can flush writeback on some filesystems.
     pub close: std::time::Duration,
+    /// Threads that wrote a diff dump; 1 for a full one.
+    pub threads: usize,
 }
 
 /// Forwards every call to the file unchanged while counting what the dump writes.
@@ -571,6 +573,7 @@ impl Vm {
     /// When `untrusted_merge` is set, an existing same-size balloon image has no reliable
     /// presence map. Write a full image so an old zero hole cannot inherit base data.
     /// `sync` false leaves the file unsynced for the caller to make durable.
+    /// A diff writes its dirty pages on up to `dump_threads` threads.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn snapshot_memory_to_file(
         &self,
@@ -581,6 +584,7 @@ impl Vm {
         balloon_layout: Option<&GuestMemoryState>,
         untrusted_merge: bool,
         sync: bool,
+        dump_threads: usize,
         stats: &mut DumpStats,
     ) -> Result<Option<DiffDump>, CreateSnapshotError> {
         use self::CreateSnapshotError::*;
@@ -649,16 +653,19 @@ impl Vm {
                     hole_ranges(&mut file, zero_ranges.iter().chain(&discarded_file))?;
                 }
                 let dirty_bitmap = self.get_dirty_bitmap()?;
-                let mut dumped_pages = self.guest_memory().dump_dirty(
-                    &mut CountingWriter {
-                        inner: &mut file,
-                        stats: &mut *stats,
-                    },
+                let dump = self.guest_memory().dump_dirty(
+                    &file,
                     &dirty_bitmap,
                     zero_skip,
                     &discarded,
+                    dump_threads,
                 )?;
                 let page_size = host_page_size() as u64;
+                let pages: u64 = dump.pages.iter().map(|w| u64::from(w.count_ones())).sum();
+                stats.bytes += pages * page_size;
+                stats.runs += dump.writes;
+                stats.threads = dump.threads;
+                let mut dumped_pages = dump.pages;
                 for &(offset, len) in zero_ranges.iter().chain(&discarded_file) {
                     for page in offset / page_size..(offset + len) / page_size {
                         let page = u64_to_usize(page);
@@ -687,6 +694,7 @@ impl Vm {
                 } else {
                     self.guest_memory().dump(&mut out, &discarded)?;
                 }
+                stats.threads = 1;
                 self.reset_dirty_bitmap();
                 self.guest_memory().reset_dirty();
                 None
@@ -1276,6 +1284,7 @@ pub(crate) mod tests {
                     Some(&mem.describe()),
                     false,
                     true,
+                    1,
                     &mut DumpStats::default(),
                 )
                 .unwrap();
@@ -1337,6 +1346,7 @@ pub(crate) mod tests {
                 Some(&mem.describe()),
                 true,
                 true,
+                1,
                 &mut DumpStats::default(),
             )
             .unwrap();
@@ -1416,6 +1426,7 @@ pub(crate) mod tests {
             None,
             false,
             true,
+            1,
             &mut stats,
         )
         .unwrap();
@@ -1461,6 +1472,7 @@ pub(crate) mod tests {
                 None,
                 false,
                 true,
+                1,
                 &mut DumpStats::default(),
             )
             .unwrap()
