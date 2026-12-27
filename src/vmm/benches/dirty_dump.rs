@@ -3,15 +3,14 @@
 
 //! Diff snapshot memory dump throughput by thread count. `FC_BENCH_DUMP_MIB` sets the guest
 //! size (default 2048) and `FC_BENCH_DUMP_DIR` where the memory file goes (default the temp
-//! directory); point it at the filesystem snapshots are written to.
-
-use std::fs::OpenOptions;
+//! directory); point it at the filesystem snapshots are written to. The guest memory is
+//! filled, so it needs that much free RAM.
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use vmm::DirtyBitmap;
 use vmm::vmm_config::machine_config::HugePageConfig;
 use vmm::vstate::memory::test_utils::into_region_ext;
-use vmm::vstate::memory::{GuestAddress, GuestMemoryExtension, anonymous};
+use vmm::vstate::memory::{Bytes, GuestAddress, GuestMemoryExtension, anonymous};
 
 const PAGE: usize = 4096;
 
@@ -27,6 +26,12 @@ pub fn bench_dump_dirty(c: &mut Criterion) {
         )
         .unwrap(),
     );
+    // Real pages, not the shared zero page an untouched mapping reads as.
+    let fill = vec![0xa5u8; 1 << 20];
+    for i in 0..mib {
+        mem.write_slice(&fill, GuestAddress((i as u64) << 20))
+            .unwrap();
+    }
     let patterns: [(&str, fn(usize) -> bool); 4] = [
         ("all", |_| true),
         ("runs16", |p| (p / 16) % 2 == 0),
@@ -35,7 +40,6 @@ pub fn bench_dump_dirty(c: &mut Criterion) {
         // Nearly idle: what the bitmap scan alone costs.
         ("sparse", |p| p % 4096 == 0),
     ];
-    let path = format!("{dir}/fc-bench-dirty-dump");
     let mut group = c.benchmark_group("dump_dirty");
     group.sample_size(10);
     for (name, dirty) in patterns {
@@ -51,13 +55,7 @@ pub fn bench_dump_dirty(c: &mut Criterion) {
                 b.iter_batched(
                     || {
                         // A fresh sparse file each time, as a first diff of a restored VM.
-                        let _ = std::fs::remove_file(&path);
-                        let file = OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .create_new(true)
-                            .open(&path)
-                            .unwrap();
+                        let file = tempfile::tempfile_in(&dir).unwrap();
                         file.set_len((pages * PAGE) as u64).unwrap();
                         file
                     },
@@ -68,7 +66,6 @@ pub fn bench_dump_dirty(c: &mut Criterion) {
         }
     }
     group.finish();
-    let _ = std::fs::remove_file(&path);
 }
 
 criterion_group!(dirty_dump_benches, bench_dump_dirty);
