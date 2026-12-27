@@ -7,6 +7,7 @@ use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::forget;
+use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -250,7 +251,7 @@ impl SnapshotPhases {
         format!(
             "snapshot_phases type={snapshot_type:?} total_us={} prep_us={} vmstate_us={} \
              vmstate_fsync_us={} sidecar_us={} resident_us={} dump_us={} mem_fsync_us={} \
-             close_us={} block_delta_us={} bytes={} pages={} runs={} skip_fsync={}",
+             close_us={} block_delta_us={} bytes={} pages={} runs={} dump_threads={} skip_fsync={}",
             us(self.total),
             us(self.prep),
             us(self.vmstate),
@@ -264,6 +265,7 @@ impl SnapshotPhases {
             self.mem.bytes,
             self.mem.bytes / page_size as u64,
             self.mem.runs,
+            self.mem.threads,
             self.skip_fsync,
         )
     }
@@ -426,6 +428,7 @@ fn save_snapshot(
         has_balloon.then_some(&microvm_state.vm_state.memory),
         untrusted_merge,
         sync,
+        params.mem_dump_threads.map_or(1, NonZeroUsize::get),
         &mut phases.mem,
     );
     // A failed dump may already have consumed the dirty bits, so a later punch could erase
@@ -1449,6 +1452,7 @@ mod tests {
                 dump: Duration::from_micros(7),
                 fsync: Duration::from_micros(8),
                 close: Duration::from_micros(9),
+                threads: 4,
             },
             total: Duration::from_micros(40),
             skip_fsync: true,
@@ -1457,7 +1461,7 @@ mod tests {
             phases.line(SnapshotType::Diff, 4096),
             "snapshot_phases type=Diff total_us=40 prep_us=1 vmstate_us=2 vmstate_fsync_us=3 \
              sidecar_us=4 resident_us=5 dump_us=7 mem_fsync_us=8 close_us=9 block_delta_us=6 \
-             bytes=12288 pages=3 runs=2 skip_fsync=true"
+             bytes=12288 pages=3 runs=2 dump_threads=4 skip_fsync=true"
         );
     }
 
@@ -1483,6 +1487,7 @@ mod tests {
             expected_generation: None,
             record_resident: false,
             skip_fsync,
+            mem_dump_threads: None,
         };
         let mut snapshot = |p: CreateSnapshotParams| {
             let before = SYNCS.get();
@@ -1561,6 +1566,7 @@ mod tests {
             expected_generation: None,
             record_resident: false,
             skip_fsync: true,
+            mem_dump_threads: None,
         };
 
         // A page 64 MiB into guest memory is given back, then written again.

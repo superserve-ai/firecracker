@@ -319,6 +319,23 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_put_snapshot_create_mem_dump_threads() {
+        let create = |extra: &str| {
+            let body = format!(r#"{{"snapshot_path": "foo", "mem_file_path": "bar"{extra}}}"#);
+            parse_put_snapshot(&Body::new(body), Some("create")).map(|parsed| {
+                match vmm_action_from_request(parsed) {
+                    VmmAction::CreateSnapshot(cfg) => cfg.mem_dump_threads.map(|n| n.get()),
+                    _ => panic!("expected CreateSnapshot"),
+                }
+            })
+        };
+        assert_eq!(create("").unwrap(), None);
+        assert_eq!(create(r#", "mem_dump_threads": 8"#).unwrap(), Some(8));
+        create(r#", "mem_dump_threads": 0"#).unwrap_err();
+        create(r#", "mem_dump_threads": -1"#).unwrap_err();
+    }
+
+    #[test]
     fn test_parse_put_snapshot() {
         use std::path::PathBuf;
 
@@ -339,6 +356,7 @@ mod tests {
             expected_generation: None,
             record_resident: false,
             skip_fsync: false,
+            mem_dump_threads: None,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -359,6 +377,7 @@ mod tests {
             expected_generation: None,
             record_resident: false,
             skip_fsync: false,
+            mem_dump_threads: None,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),

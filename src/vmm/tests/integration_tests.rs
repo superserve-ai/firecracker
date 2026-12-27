@@ -218,6 +218,7 @@ fn test_create_snapshot_records_resident_pages() {
                 expected_generation: None,
                 record_resident,
                 skip_fsync: false,
+                mem_dump_threads: None,
             }))
             .unwrap();
     };
@@ -279,6 +280,7 @@ fn verify_create_snapshot(
         expected_generation: None,
         record_resident: false,
         skip_fsync: false,
+        mem_dump_threads: None,
     };
 
     controller
@@ -463,6 +465,7 @@ fn test_create_snapshot_flatten_wires_through_overlay_drive() {
         expected_generation: None,
         record_resident: false,
         skip_fsync: false,
+        mem_dump_threads: None,
     };
     controller
         .handle_request(VmmAction::CreateSnapshot(params))
@@ -586,6 +589,7 @@ fn test_create_snapshot_flatten_bakes_dirty_content_into_base() {
             expected_generation: None,
             record_resident: false,
             skip_fsync: false,
+            mem_dump_threads: None,
         }))
         .expect("flatten snapshot");
 
@@ -688,6 +692,7 @@ fn flatten_snapshot_expect_overlay_err(
             expected_generation: None,
             record_resident: false,
             skip_fsync: false,
+            mem_dump_threads: None,
         }))
         .expect_err("expected overlay error from flatten");
     match err {
@@ -855,6 +860,7 @@ fn test_flatten_skips_non_overlay_device() {
             expected_generation: None,
             record_resident: false,
             skip_fsync: false,
+            mem_dump_threads: None,
         }))
         .expect("flatten must succeed even with a non-overlay drive in the mix");
 
@@ -889,6 +895,7 @@ fn test_create_snapshot_flatten_requires_delta_dir() {
         expected_generation: None,
         record_resident: false,
         skip_fsync: false,
+        mem_dump_threads: None,
     };
     let err = controller
         .handle_request(VmmAction::CreateSnapshot(params))
@@ -998,6 +1005,7 @@ fn test_guarded_snapshot_session_lifecycle() {
             expected_generation,
             record_resident: false,
             skip_fsync: false,
+            mem_dump_threads: None,
         })
     };
     fn assert_mismatch(res: Result<VmmData, VmmActionError>) {
@@ -1089,6 +1097,7 @@ fn test_guarded_snapshot_session_lifecycle() {
             expected_generation: None,
             record_resident: false,
             skip_fsync: false,
+            mem_dump_threads: None,
         }))
         .unwrap();
     assert_mismatch(controller.handle_request(diff_request(

@@ -3,6 +3,7 @@
 
 //! Configurations used in the snapshotting context.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 /// For crates that depend on `vmm` we export.
@@ -85,6 +86,9 @@ pub struct CreateSnapshotParams {
     /// flush, block map side-car, block deltas) stays durable.
     #[serde(default)]
     pub skip_fsync: bool,
+    /// Threads that write a diff's dirty pages, up to 64; one when unset.
+    #[serde(default)]
+    pub mem_dump_threads: Option<NonZeroUsize>,
 }
 
 /// Allows for changing the mapping between tap devices and host devices
